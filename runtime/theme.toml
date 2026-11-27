@@ -1,0 +1,38 @@
+"comment" = { fg = "cyan", modifiers = ["italic"] }
+"keyword" = { fg = "red", modifiers = ["bold"] }
+
+"type" = { fg = "blue" }
+"type.builtin" = { fg = "blue", modifiers = ["bold"] }
+"type.parameter" = { fg = "blue", modifiers = ["italic"] }
+
+"function" = { fg = "yellow", modifiers = ["italic"] }
+"variable" = { modifiers = ["italic"] }
+"variable.builtin" = { fg = "red", modifiers = ["italic"] }
+"variable.parameter" = { modifiers = ["italic"] }
+
+"string" = { fg = "green" }
+"string.special" = { fg = "green", modifiers = ["bold"] }
+"constant" = { fg = "yellow" }
+"constant.builtin" = { fg = "green", modifiers = ["bold", "italic"] }
+"constant.numeric" = { fg = "green" }
+
+"namespace" = { fg = "magenta", modifiers = ["bold"] }
+"special" = { fg = "magenta", modifiers = ["bold"] }
+"tag" = { fg = "red", modifiers = ["bold"] }
+"attribute" = { fg = "blue", modifiers = ["italic"] }
+"label" = { fg = "green" }
+"operator" = { fg = "red" }
+
+"markup.heading" = { fg = "magenta", modifiers = ["bold", "underline"] }
+"markup.list" = { fg = "red", modifiers = ["bold"] }
+"markup.bold" = { modifiers = ["bold"] }
+"markup.italic" = { modifiers = ["italic"] }
+"markup.strikethrough" = { modifiers = ["strikethrough"] }
+"markup.link" = { fg = "green", modifiers = ["underline"] }
+"markup.raw.inline" = { fg = "yellow" }
+
+"diff.plus" = { fg = "green" }
+"diff.minus" = { fg = "red" }
+"diff.delta" = { fg = "yellow" }
+"diff.delta.moved" = { fg = "cyan" }
+"diff.delta.conflict" = { fg = "magenta" }

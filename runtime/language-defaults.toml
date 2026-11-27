@@ -1,0 +1,51 @@
+[go]
+indent_style = "tabs"
+auto_pairs = ["()", "[]", "{}", '""', "''", "``"]
+
+[make]
+indent_style = "tabs"
+
+[python]
+auto_pairs = ["()", "[]", "{}", '""', "''"]
+
+[javascript]
+auto_pairs = ["()", "[]", "{}", '""', "''", "``"]
+
+[jsx]
+auto_pairs = ["()", "[]", "{}", '""', "''", "``"]
+
+[typescript]
+auto_pairs = ["()", "[]", "{}", '""', "''", "``"]
+
+[tsx]
+auto_pairs = ["()", "[]", "{}", '""', "''", "``"]
+
+[bash]
+auto_pairs = ["()", "[]", "{}", '""', "''"]
+
+[ruby]
+auto_pairs = ["()", "[]", "{}", '""', "''"]
+
+[lua]
+auto_pairs = ["()", "[]", "{}", '""', "''"]
+
+[c]
+auto_pairs = ["()", "[]", "{}", '""', "''"]
+
+[cpp]
+auto_pairs = ["()", "[]", "{}", '""', "''"]
+
+[java]
+auto_pairs = ["()", "[]", "{}", '""', "''"]
+
+[c-sharp]
+auto_pairs = ["()", "[]", "{}", '""', "''"]
+
+[json]
+auto_pairs = ["[]", "{}", '""']
+
+[yaml]
+auto_pairs = ["[]", "{}", '""', "''"]
+
+[toml]
+auto_pairs = ["[]", "{}", '""', "''"]
