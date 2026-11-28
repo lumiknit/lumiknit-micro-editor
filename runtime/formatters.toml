@@ -1,0 +1,62 @@
+# Formatter presets for edit:format. Each runs as a shell job with
+# stdin = buffer, output = replace, check_exit = true: the buffer goes to stdin,
+# stdout replaces the buffer, and a non-zero exit leaves the buffer unchanged.
+# {file} in args is replaced with the buffer's path. Missing executables fall back
+# to the language server.
+[go]
+command = "gofmt"
+
+[python]
+command = "ruff"
+args = ["format", "--stdin-filename", "{file}", "-"]
+
+[javascript]
+command = "prettier"
+args = ["--stdin-filepath", "{file}"]
+
+[jsx]
+command = "prettier"
+args = ["--stdin-filepath", "{file}"]
+
+[typescript]
+command = "prettier"
+args = ["--stdin-filepath", "{file}"]
+
+[tsx]
+command = "prettier"
+args = ["--stdin-filepath", "{file}"]
+
+[json]
+command = "prettier"
+args = ["--stdin-filepath", "{file}"]
+
+[yaml]
+command = "prettier"
+args = ["--stdin-filepath", "{file}"]
+
+[markdown]
+command = "prettier"
+args = ["--stdin-filepath", "{file}"]
+
+[toml]
+command = "taplo"
+args = ["fmt", "-"]
+
+[bash]
+command = "shfmt"
+args = ["-filename", "{file}"]
+
+[c]
+command = "clang-format"
+args = ["--assume-filename={file}"]
+
+[cpp]
+command = "clang-format"
+args = ["--assume-filename={file}"]
+
+[zig]
+command = "zig"
+args = ["fmt", "--stdin"]
+
+[fish]
+command = "fish_indent"

@@ -1,0 +1,78 @@
+# Built-in keymap group "alty": Alt-based keys for editing from the home row.
+# Mount it with [keymap] mount = [...]. See the Keymaps section of the guide.
+# Notation: alt+x is Alt+X. alt+shift+x is Alt+Shift+X. A capital letter in a key name
+# also means shift. On macOS, set the terminal's Option key to act as Meta or Alt.
+
+[any]
+# Movement: h j k l. Add shift to extend the selection.
+"alt+h" = "nav:left"
+"alt+j" = "nav:down"
+"alt+k" = "nav:up"
+"alt+l" = "nav:right"
+"alt+shift+h" = "edit:select_left"
+"alt+shift+j" = "edit:select_down"
+"alt+shift+k" = "edit:select_up"
+"alt+shift+l" = "edit:select_right"
+"alt+y" = "nav:smart_line_start"
+"alt+shift+y" = "edit:select_smart_line_start"
+"alt+o" = "nav:line_end"
+"alt+shift+o" = "edit:select_line_end"
+"alt+u" = "nav:subword_left"
+"alt+i" = "nav:subword_right"
+"alt+shift+u" = "edit:select_subword_left"
+"alt+shift+i" = "edit:select_subword_right"
+"alt+," = "nav:half_page_up"
+"alt+." = "nav:half_page_down"
+"alt+<" = "edit:select_half_page_up"
+"alt+>" = "edit:select_half_page_down"
+"alt+/" = "nav:buffer_end"
+"alt+?" = "nav:buffer_start"
+"alt+]" = "nav:matching_bracket"
+
+# Selection and expansion.
+"alt+a" = "edit:select_line"
+"alt+shift+a" = "edit:select_all"
+"alt+w" = "ts:smart_expand"
+"alt+shift+w" = "ts:smart_shrink"
+"alt+b" = "edit:select_next_occurrence"
+"alt+shift+b" = "edit:add_cursor_down"
+
+# Clipboard and deletion.
+"alt+c" = "edit:copy"
+"alt+x" = "edit:cut"
+"alt+v" = "edit:paste"
+"alt+d" = "edit:delete"
+"alt+shift+d" = "edit:delete_word_forward"
+"alt+shift+x" = "edit:cut_to_line_end"
+"alt+backspace" = "edit:delete_word_backward"
+"ctrl+alt+h" = "edit:delete_word_backward"
+
+# Lines.
+"alt+m" = "edit:join_below"
+"alt+shift+m" = "edit:join_above"
+"ctrl+alt+j" = "edit:join_below"
+
+# Files, buffers, and palettes.
+"alt+e" = "nav:goto_palette"
+"alt+shift+e" = "file:open"
+"alt+p" = "nav:goto_palette"
+"alt+shift+p" = "app:palette"
+"alt+g" = "nav:goto_line"
+"alt+f" = "search:regex"
+"alt+shift+f" = "nav:live_grep"
+"alt+r" = "search:replace"
+"alt+n" = "buffer:new"
+"alt+s" = "file:save"
+"alt+shift+s" = "file:save_as"
+"ctrl+alt+s" = "file:save_all_quit"
+"alt+q" = "buffer:close"
+"alt+shift+q" = "buffer:close_all"
+
+# History and completion.
+"alt+z" = "edit:undo"
+"alt+shift+z" = "edit:redo"
+"alt+;" = "edit:complete_or_accept"
+
+# Shell.
+"ctrl+|" = "shell:pipe"
+"ctrl+j" = "shell:run_selection"

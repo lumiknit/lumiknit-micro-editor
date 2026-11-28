@@ -1,38 +1,115 @@
 use crossterm::style::Colored;
 use serde::{Deserialize, Deserializer};
 use std::{
-    collections::HashMap,
-    env,
+    collections::{BTreeMap, HashMap},
+    env, fs,
     io::{self, Write},
+    path::{Path, PathBuf},
 };
+
+/// The name of the built-in theme, `runtime/theme.toml`.
+pub const DEFAULT_THEME: &str = "default";
+
+/// The built-in theme file. `lu --theme` prints it.
+pub const BUILTIN_SOURCE: &str = include_str!("../runtime/theme.toml");
 
 pub struct Theme {
     styles: HashMap<String, TextStyle>,
 }
 
+/// A theme file in the themes directory.
+pub struct ThemeFile {
+    pub path: PathBuf,
+    /// The `name` key, or why the file is not a usable theme.
+    pub name: Result<String, String>,
+    styles: toml::Table,
+}
+
+/// The theme files in `dir`, sorted by path. A missing directory has none.
+pub fn scan(dir: &Path) -> Vec<ThemeFile> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "toml") && path.is_file())
+        .collect();
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|path| {
+            let (name, styles) = parse_theme_file(&path);
+            ThemeFile { path, name, styles }
+        })
+        .collect()
+}
+
+fn parse_theme_file(path: &Path) -> (Result<String, String>, toml::Table) {
+    let parsed = fs::read_to_string(path)
+        .map_err(|error| error.to_string())
+        .and_then(|text| toml::from_str::<toml::Table>(&text).map_err(|error| error.to_string()));
+    let mut table = match parsed {
+        Ok(table) => table,
+        Err(error) => return (Err(error), toml::Table::new()),
+    };
+    let name = match table.remove("name") {
+        Some(toml::Value::String(name)) if !name.is_empty() => Ok(name),
+        _ => Err("missing top-level name = \"...\"".into()),
+    };
+    (name, table)
+}
+
 impl Theme {
-    pub fn load(overrides: HashMap<String, StyleConfig>) -> Result<Self, String> {
+    /// Loads the theme called `name`. A theme file in `themes` is applied over the built-in
+    /// styles. `default` is the built-in theme itself, so it needs no file.
+    pub fn load(name: &str, themes: Option<&Path>) -> Result<Self, String> {
         let depth = ColorDepth::detect(
             &env::var("TERM").unwrap_or_default(),
             &env::var("COLORTERM").unwrap_or_default(),
         );
-        Self::with_depth(overrides, depth)
+        let found = themes.map(scan).unwrap_or_default().into_iter().find(
+            |file| matches!(&file.name, Ok(found) if found == name),
+        );
+        let styles = match found {
+            Some(file) => file.styles,
+            None if name == DEFAULT_THEME => toml::Table::new(),
+            None => {
+                return Err(format!(
+                    "Unknown theme {name}. Theme files live in the themes directory; lu --themes lists them."
+                ));
+            }
+        };
+        Self::with_depth(styles, depth)
     }
 
-    fn with_depth(
-        overrides: HashMap<String, StyleConfig>,
-        depth: ColorDepth,
-    ) -> Result<Self, String> {
-        let mut styles: HashMap<String, StyleConfig> =
-            toml::from_str(include_str!("../runtime/theme.toml"))
-                .map_err(|error| format!("Default theme: {error}"))?;
-        styles.extend(overrides);
-        Ok(Self {
-            styles: styles
-                .into_iter()
-                .map(|(scope, style)| (scope, style.resolve(depth)))
-                .collect(),
-        })
+    /// The built-in theme with `user` style tables applied on top.
+    #[cfg(test)]
+    pub fn with_overrides(user: toml::Table) -> Result<Self, String> {
+        let depth = ColorDepth::detect(
+            &env::var("TERM").unwrap_or_default(),
+            &env::var("COLORTERM").unwrap_or_default(),
+        );
+        Self::with_depth(user, depth)
+    }
+
+    fn with_depth(user: toml::Table, depth: ColorDepth) -> Result<Self, String> {
+        let mut defaults: toml::Table =
+            toml::from_str(BUILTIN_SOURCE).map_err(|error| format!("Default theme: {error}"))?;
+        defaults.remove("name");
+        // Scopes merge by name, so a user style replaces the built-in style as a whole.
+        let mut scopes = BTreeMap::new();
+        collect_scopes("", &defaults, &mut scopes);
+        collect_scopes("", &user, &mut scopes);
+        let styles = scopes
+            .into_iter()
+            .map(|(scope, value)| {
+                let style: StyleConfig = value
+                    .try_into()
+                    .map_err(|error| format!("Theme {scope}: {error}"))?;
+                Ok((scope, style.resolve(depth)))
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(Self { styles })
     }
 
     pub fn style(&self, capture: &str) -> Option<TextStyle> {
@@ -46,15 +123,13 @@ impl Theme {
             "text.emphasis" => "markup.italic",
             "text.strong" => "markup.bold",
             "text.strike" => "markup.strikethrough",
-            "punctuation.special" => "special",
-            "string.escape" => "string.special",
             _ => match capture.split('.').next()? {
                 "conditional" | "repeat" | "exception" | "include" | "storage" => "keyword",
                 "character" | "regex" => "string",
                 "escape" => "string.special",
                 "number" | "float" => "constant.numeric",
                 "boolean" => "constant.builtin",
-                "constructor" | "method" => "function",
+                "method" => "function",
                 "module" => "namespace",
                 "property" => "variable",
                 _ => return None,
@@ -74,11 +149,70 @@ impl Theme {
     }
 }
 
+/// Flattens a theme table into `scope -> style value`. A table with style keys, or an
+/// empty table, is a style. Any other table is a group, and its keys get the group
+/// name as a prefix, so `[file_list] directory = {...}` is `"file_list.directory"`.
+fn collect_scopes(prefix: &str, table: &toml::Table, scopes: &mut BTreeMap<String, toml::Value>) {
+    for (key, value) in table {
+        let scope = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match value {
+            toml::Value::Table(inner) if !is_style(inner) => collect_scopes(&scope, inner, scopes),
+            _ => {
+                scopes.insert(scope, value.clone());
+            }
+        }
+    }
+}
+
+fn is_style(table: &toml::Table) -> bool {
+    table.is_empty()
+        || table
+            .keys()
+            .any(|key| matches!(key.as_str(), "fg" | "bg" | "modifiers" | "underline"))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TextStyle {
     fg: Option<Color>,
     bg: Option<Color>,
     modifiers: u8,
+    underline: Option<Underline>,
+}
+
+/// An underline with its shape and an optional color (the terminal's default otherwise).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Underline {
+    shape: UnderlineShape,
+    color: Option<Color>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UnderlineShape {
+    #[default]
+    Line,
+    Curl,
+    Dotted,
+    Dashed,
+    Double,
+}
+
+impl UnderlineShape {
+    /// The SGR parameter for this shape. Curly, dotted and dashed use the colon subparameter
+    /// form, which terminals without support show as a plain underline.
+    fn sgr(self) -> &'static str {
+        match self {
+            Self::Line => "4",
+            Self::Curl => "4:3",
+            Self::Dotted => "4:4",
+            Self::Dashed => "4:5",
+            Self::Double => "21",
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -87,6 +221,15 @@ pub struct StyleConfig {
     fg: Option<ColorChoice>,
     bg: Option<ColorChoice>,
     modifiers: Vec<Modifier>,
+    underline: Option<UnderlineConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnderlineConfig {
+    #[serde(default)]
+    style: UnderlineShape,
+    color: Option<ColorChoice>,
 }
 
 impl StyleConfig {
@@ -98,6 +241,10 @@ impl StyleConfig {
                 .modifiers
                 .into_iter()
                 .fold(0, |bits, modifier| bits | modifier.bit()),
+            underline: self.underline.map(|underline| Underline {
+                shape: underline.style,
+                color: underline.color.and_then(|choice| choice.resolve(depth)),
+            }),
         }
     }
 }
@@ -142,6 +289,43 @@ impl ColorChoice {
 }
 
 impl TextStyle {
+    /// A style that only reverses the text.
+    pub fn reversed() -> Self {
+        Self {
+            modifiers: Modifier::Reversed.bit(),
+            ..Self::default()
+        }
+    }
+
+    pub fn underline(self) -> Option<Underline> {
+        self.underline
+    }
+
+    /// This style with the given underline. The underline is set, not added to a modifier.
+    pub fn underlined_by(self, underline: Underline) -> Self {
+        Self {
+            underline: Some(underline),
+            ..self
+        }
+    }
+
+    pub fn without_underline(self) -> Self {
+        Self {
+            underline: None,
+            ..self
+        }
+    }
+
+    /// This style with `other` on top: its colors and underline when it sets them, and both
+    /// sets of modifiers.
+    pub fn overlay(self, other: TextStyle) -> Self {
+        Self {
+            fg: other.fg.or(self.fg),
+            bg: other.bg.or(self.bg),
+            modifiers: self.modifiers | other.modifiers,
+            underline: other.underline.or(self.underline),
+        }
+    }
     pub fn write(self, out: &mut impl Write) -> io::Result<()> {
         self.write_sgr(out, !Colored::ansi_color_disabled_memoized())
     }
@@ -156,8 +340,18 @@ impl TextStyle {
             Modifier::Reversed,
             Modifier::Strikethrough,
         ] {
+            // A styled underline replaces the plain underline modifier.
+            if matches!(modifier, Modifier::Underline) && self.underline.is_some() {
+                continue;
+            }
             if self.modifiers & modifier.bit() != 0 {
                 write!(out, ";{}", modifier.code())?;
+            }
+        }
+        if let Some(underline) = self.underline {
+            write!(out, ";{}", underline.shape.sgr())?;
+            if let (true, Some(color)) = (color, underline.color) {
+                color.write_underline_sgr(out)?;
             }
         }
         if color {
@@ -240,6 +434,14 @@ impl Color {
         Some(Self::Ansi(index as u8 + offset))
     }
 
+    /// The underline color parameters, `58;5;N` or `58;2;R;G;B`.
+    fn write_underline_sgr(self, out: &mut impl Write) -> io::Result<()> {
+        match self {
+            Self::Ansi(index) | Self::Indexed(index) => write!(out, ";58;5;{index}"),
+            Self::Rgb(red, green, blue) => write!(out, ";58;2;{red};{green};{blue}"),
+        }
+    }
+
     fn write_sgr(self, out: &mut impl Write, background: bool) -> io::Result<()> {
         let offset = if background { 10 } else { 0 };
         match self {
@@ -283,7 +485,7 @@ mod tests {
 
     #[test]
     fn default_theme_uses_ansi_slots_and_resolves_specific_scopes() {
-        let theme = Theme::load(HashMap::new()).unwrap();
+        let theme = Theme::with_overrides(toml::Table::new()).unwrap();
         assert_eq!(
             sgr(theme.style("keyword.control").unwrap(), true),
             "\x1b[0;1;31m"
@@ -313,15 +515,62 @@ mod tests {
         let styles =
             toml::from_str(r##""function" = { fg = "#ddb66a", modifiers = ["underline"] }"##)
                 .unwrap();
-        let theme = Theme::load(styles).unwrap();
+        let theme = Theme::with_overrides(styles).unwrap();
         let style = theme.style("function.method").unwrap();
         assert_eq!(sgr(style, true), "\x1b[0;4;38;2;221;182;106m");
         assert_eq!(sgr(style, false), "\x1b[0;4m");
     }
 
     #[test]
+    fn grouped_tables_flatten_and_styles_replace_whole() {
+        // `[file_list] directory` is the same scope as "file_list.directory". A user style
+        // replaces the built-in style entirely, so the default bold is gone.
+        let user: toml::Table = toml::from_str(
+            "[file_list]\ndirectory = { fg = \"red\" }\n\n[markup]\nlink = { fg = \"cyan\" }\n",
+        )
+        .unwrap();
+        let theme = Theme::with_overrides(user).unwrap();
+        assert_eq!(sgr(theme.style("file_list.directory").unwrap(), true), "\x1b[0;31m");
+        assert_eq!(sgr(theme.style("markup.link").unwrap(), true), "\x1b[0;36m");
+        // Groups from the built-in file still apply.
+        assert!(theme.style("file_list.symlink").is_some());
+        // Nested dotted names and grouped tables mean the same thing.
+        let dotted: toml::Table = toml::from_str("\"file_list.directory\" = { fg = \"red\" }").unwrap();
+        let theme = Theme::with_overrides(dotted).unwrap();
+        assert_eq!(sgr(theme.style("file_list.directory").unwrap(), true), "\x1b[0;31m");
+    }
+
+    #[test]
+    fn underline_shape_and_color_are_written_as_sgr() {
+        let styles: toml::Table = toml::from_str(
+            "\"keyword\" = { fg = \"red\", underline = { style = \"curl\", color = \"#ff0000\" } }\n\"type\" = { underline = { style = \"dotted\" } }\n",
+        )
+        .unwrap();
+        let theme = Theme::with_overrides(styles).unwrap();
+        let keyword = theme.style("keyword").unwrap();
+        assert_eq!(sgr(keyword, true), "\x1b[0;4:3;58;2;255;0;0;31m");
+        // Without color support the shape stays and the color goes.
+        assert_eq!(sgr(keyword, false), "\x1b[0;4:3m");
+        assert_eq!(sgr(theme.style("type").unwrap(), true), "\x1b[0;4:4m");
+        // The built-in diagnostics underline: errors curl, hints dotted.
+        let defaults = Theme::with_overrides(toml::Table::new()).unwrap();
+        let error = defaults.style("diagnostic.error").unwrap().underline().unwrap();
+        assert_eq!(error.shape, UnderlineShape::Curl);
+        assert_eq!(error.color, Some(Color::Ansi(1)));
+        let hint = defaults.style("diagnostic.hint").unwrap().underline().unwrap();
+        assert_eq!(hint.shape, UnderlineShape::Dotted);
+        assert_eq!(sgr(defaults.style("diagnostic.hint").unwrap(), true), "\x1b[0;4:4;58;5;8;32m");
+    }
+
+    #[test]
+    fn unknown_style_keys_are_errors() {
+        let user: toml::Table = toml::from_str("\"keyword\" = { fg = \"red\", underline = true }").unwrap();
+        assert!(Theme::with_overrides(user).is_err());
+    }
+
+    #[test]
     fn markdown_capture_aliases_use_markup_styles_and_respect_overrides() {
-        let theme = Theme::load(Default::default()).unwrap();
+        let theme = Theme::with_overrides(Default::default()).unwrap();
         for (capture, scope) in [
             ("text.title", "markup.heading"),
             ("text.strong", "markup.bold"),
@@ -333,7 +582,7 @@ mod tests {
             assert_eq!(theme.style(capture), theme.style(scope));
         }
         let styles = toml::from_str(r#""text.title" = { fg = "cyan" }"#).unwrap();
-        let theme = Theme::load(styles).unwrap();
+        let theme = Theme::with_overrides(styles).unwrap();
         assert_eq!(sgr(theme.style("text.title").unwrap(), true), "\x1b[0;36m");
     }
 

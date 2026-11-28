@@ -1,0 +1,99 @@
+# lu loads this configuration at startup. Restart lu after editing it.
+# The file is ~/.lu/config.toml (or $LU_HOME/config.toml). Print the home: lu --home-dir
+# Language-specific defaults: lu --language NAME
+# Theme scopes and colors: lu --theme. Available themes: lu --themes
+# Effective keys: lu --keys
+
+# Theme name. Built-in: "default". Other names load ~/.lu/themes/NAME.toml by its name key.
+theme = "default"
+
+[editor]
+undo_limit = 1000 # Number of undo groups per buffer. 0 disables undo.
+atomic_save = true # true: save through a temp file and rename it over the target. false: always rewrite the target in place.
+
+# Per-language settings: indentation, auto pairs, comments, save hooks, formatter and LSP.
+# [languages.default] applies to every language. [languages.NAME] applies to one language
+# and wins over it. The built-in values are in lu --language NAME. Example:
+#
+#[languages.default]
+#indent_style = "spaces"  # auto | tabs | spaces
+#tab_size = 2             # Positive display and indentation width.
+#auto_pairs = ["()", "[]", "{}"] # Two-character pairs. [] disables pairing.
+#auto_indent = true       # Copy the indentation when inserting a new line.
+#trim_trailing_whitespace = true # Remove trailing spaces and tabs on every line when saving.
+#ensure_final_newline = true     # End the file with a line break when saving.
+#format_on_save = true           # Run the formatter first. Save waits; a failure still saves.
+#
+#[languages.go]
+#tab_size = 8
+#lsp = { enabled = false }  # or command = ["gopls", "serve"] to replace the server
+
+[view]
+wrap = true # Wrap long logical lines.
+line_numbers = "off" # absolute | relative | off
+
+[view.gutter]
+diagnostics = true # Reserve a column for diagnostic markers.
+diff = true        # Reserve a column for changed lines.
+# Each marker must fit in one terminal cell. A space hides that marker.
+error = "×"
+warning = "▲"
+info = "●"
+hint = "·"
+added = "▍"
+modified = "▍"
+deleted = "▔"
+
+[ui]
+cursor_in = 0 # Keep this many rows above and below the cursor when possible.
+# Available items: file, path, pos, indent_style, goto_palette, lsp, diagnostics, selections, format.
+# Left shows the buffer state marker and path (path truncates from the left). Right shows the
+# LSP spinner, error and warning counts, the selection count, the encoding, CRLF and a non-default
+# indent, then the position.
+status_bar_left = ["path"]
+status_bar_right = ["lsp", "diagnostics", "selections", "format", "pos"]
+
+[ui.mouse]
+# enabled = true # Omit to detect terminal support.
+scroll_lines = 3 # Rows per scroll event. 0 disables wheel scrolling.
+
+[ui.diagnostics]
+popup = true # Show the current line's diagnostic in the top-right corner while editing.
+minimum_severity = "hint" # error | warning | info | hint
+max_width = 50 # Cells across the diagnostic overlay. Long messages wrap within it.
+
+[autocomplete]
+enabled = true
+max_height = 6 # Maximum candidate rows.
+border = true
+
+[git]
+enabled = true
+gutter_base = "head" # head | index (staged content)
+
+[keymap]
+# Key groups applied in order. A later group replaces an earlier one for the same key
+# and selection scope. Built-in groups: alty (Alt-based keys), core (common keys).
+# "user" is always available and starts empty.
+mount = ["alty", "core", "user"]
+
+# Keys: letters, digits, names such as enter, esc, tab, backspace, pageup, f5, space,
+# plus, minus; modifiers ctrl, alt (option), shift, super (cmd), hyper. Example: ctrl+shift+p.
+# Command ids: lu --commands. Effective keys and their groups: lu --keys.
+#
+# Add entries to a group with [keymap.groups.NAME.any] (all selections) and
+# [keymap.groups.NAME.range] (selected text only). A group with a built-in name merges
+# over that built-in group, key by key. Values are one id or an array of ids run in order.
+# [] unbinds the key. Any invalid entry makes lu report an error and start with the defaults.
+#
+#[keymap.groups.user.any]
+#"ctrl+k" = "file:save"
+#"ctrl+j" = ["nav:line_start", "edit:select_line_end", "edit:cut"] # run in order
+#"ctrl+x" = []  # [] unbinds the key
+#
+#[keymap.groups.user.range]
+#"tab" = "edit:indent_lines"
+#
+# To use only the core keys: mount = ["core", "user"]
+
+# Per-language overrides use [languages.default] and [languages.NAME] (see above).

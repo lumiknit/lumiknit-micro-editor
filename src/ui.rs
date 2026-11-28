@@ -1,200 +1,522 @@
+mod editor;
+mod popup;
+pub(crate) mod screen;
+mod status;
+
 use crate::{
-    app::{App, Confirm, GotoInput, Menu, Popup, Prompt},
-    buffer::{Buffer, cell_width},
-    config::StatusItem,
-    diff::LineChange,
-    keymap::Command,
-    layout::{LineLayout, LineNumbers, Viewport, VisibleRow, VisualRow},
-    search::{MatchStyle, Search},
-    syntax::Highlight,
-    theme::TextStyle,
+    app::{App, Hit, HitTarget},
+    layout::{Viewport, VisibleRow},
+    pane::Split,
+    search::Search,
+    theme::Theme,
 };
 use crossterm::{
     QueueableCommand,
     cursor::{Hide, MoveTo, Show},
-    style::{Attribute, Print, SetAttribute},
+    style::{Attribute, SetAttribute},
     terminal::{self, Clear, ClearType},
 };
-use lsp_types::{Diagnostic, DiagnosticSeverity};
+use editor::{CachedRow, EditorRows, Geometry};
+use crate::popup::render::Overlay;
+use popup::{build_popup, search_row};
+use screen::{Row, Style};
+use status::{StatusHits, status_row};
 use std::{
     io::{self, Write},
     ops::Range,
+    path::Path,
     rc::Rc,
+    time::{Duration, Instant},
 };
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Style {
-    #[default]
-    Plain,
-    Dim,
-    Reverse,
-    SearchMatch,
-    SearchCurrent,
-    Syntax(TextStyle),
+/// Smallest terminal that still gets a pane layout; smaller sizes show a notice.
+const MIN_WIDTH: u16 = 4;
+const MIN_HEIGHT: u16 = 1;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ScrollPosition {
+    pub(crate) start: usize,
+    pub(crate) visible: usize,
+    pub(crate) total: usize,
+}
+
+impl ScrollPosition {
+    fn thumb(self, height: usize) -> Range<usize> {
+        if height == 0 || self.total == 0 {
+            return 0..0;
+        }
+        let size = (height * self.visible / self.total).clamp(1, height);
+        let remaining = self.total.saturating_sub(self.visible);
+        let start = if remaining == 0 {
+            0
+        } else {
+            (height - size) * self.start.min(remaining) / remaining
+        };
+        start..start + size
+    }
+
+    fn deadline(self, old: Self, until: Option<Instant>, now: Instant) -> Option<Instant> {
+        if self.start != old.start && self.total == old.total {
+            Some(now + Duration::from_millis(500))
+        } else {
+            until.filter(|until| *until > now)
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Rect {
+    pub(crate) x: u16,
+    pub(crate) y: u16,
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+}
+
+impl Rect {
+    fn contains(self, x: u16, y: u16) -> bool {
+        (self.x..self.x + self.width).contains(&x) && (self.y..self.y + self.height).contains(&y)
+    }
+
+    fn columns(self) -> Range<usize> {
+        usize::from(self.x)..usize::from(self.x + self.width)
+    }
+
+    fn rows(self) -> Range<u16> {
+        self.y..self.y + self.height
+    }
 }
 
 #[derive(PartialEq, Eq)]
-struct Span {
-    style: Style,
-    text: String,
+struct ScreenLayout {
+    size: (u16, u16),
+    panes: [Option<Rect>; 2],
+    divider: Option<(Rect, &'static str)>,
 }
 
-#[derive(Default, PartialEq, Eq)]
-struct Row {
-    spans: Vec<Span>,
-    cells: usize,
-}
-
-impl Row {
-    fn fill_aligned(
-        &mut self,
-        left: &str,
-        right: Option<&str>,
-        width: usize,
-        style: Style,
-    ) -> usize {
-        if let Some(right) = right.filter(|right| !right.is_empty()) {
-            let cells = unicode_width::UnicodeWidthStr::width(right);
-            if left.is_empty() && cells > width {
-                return self.fill(right, width, style);
+impl ScreenLayout {
+    fn new(width: u16, height: u16, split: Option<Split>, active: usize) -> Self {
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        let (panes, divider) = match split {
+            Some(Split::SideBySide) if width >= 3 => {
+                let half = (width - 1) / 2;
+                let first = Rect {
+                    width: half,
+                    ..screen
+                };
+                let second = Rect {
+                    x: half + 1,
+                    width: width - half - 1,
+                    ..screen
+                };
+                let divider = Rect {
+                    x: half,
+                    width: 1,
+                    ..screen
+                };
+                ([Some(first), Some(second)], Some((divider, "│")))
             }
-            let gap = if left.is_empty() { 0 } else { 2 };
-            if cells + gap < width || (left.is_empty() && cells <= width) {
-                let written = self.fill(left, width - cells - gap, style);
-                self.spaces(gap, style);
-                self.fill(right, cells, style);
-                return written;
+            Some(Split::Stacked) if height >= 5 => {
+                let half = (height - 1) / 2;
+                let first = Rect {
+                    height: half,
+                    ..screen
+                };
+                let second = Rect {
+                    y: half + 1,
+                    height: height - half - 1,
+                    ..screen
+                };
+                let divider = Rect {
+                    y: half,
+                    height: 1,
+                    ..screen
+                };
+                ([Some(first), Some(second)], Some((divider, "─")))
             }
+            _ => {
+                let mut panes = [None; 2];
+                panes[active] = Some(screen);
+                (panes, None)
+            }
+        };
+        Self {
+            size: (width, height),
+            panes,
+            divider,
         }
-        self.fill(left, width, style)
     }
+}
 
-    fn push(&mut self, text: &str, cells: usize, style: Style) {
-        if cells == 0 {
-            return;
-        }
-        if let Some(span) = self.spans.last_mut().filter(|span| span.style == style) {
-            span.text.push_str(text);
+/// The row shown below the last line of the buffer: a `~` in the leftmost gutter column, or
+/// in the first text column when the gutter has no columns. The rest of the row is blank.
+fn past_end_row(geometry: Geometry, width: usize, theme: &Theme) -> Row {
+    let gutter = geometry.diagnostic_gutter || geometry.diff_gutter || geometry.number_width != 0;
+    let column = if gutter { 0 } else { usize::from(geometry.markers) };
+    let style = theme
+        .style("ui.gutter.eof")
+        .map_or(Style::Dim, Style::Themed);
+    let mut row = Row::default();
+    if column < width {
+        row.spaces(column, Style::Plain);
+        row.push("~", 1, style);
+    }
+    row.spaces(width.saturating_sub(row.cells), Style::Plain);
+    row
+}
+
+struct PaneFrame {
+    rect: Rect,
+    viewport: Viewport,
+    geometry: Geometry,
+    body: Vec<Option<CachedRow>>,
+    /// The rows below the end of the buffer. `None` for aligned compare panes, whose gaps
+    /// stay blank.
+    past_end: Option<Row>,
+    blank: Rc<Row>,
+    status: Row,
+    status_hits: StatusHits,
+    search: Option<Row>,
+    cursor: Option<(u16, u16)>,
+    document_id: usize,
+    scroll: Option<ScrollPosition>,
+    scroll_until: Option<Instant>,
+    scroll_rows: Vec<(usize, Row)>,
+}
+
+impl PaneFrame {
+    fn build(
+        app: &mut App,
+        pane: usize,
+        rect: Rect,
+        height: u16,
+        previous: Option<&Self>,
+        now: Instant,
+        cwd: Option<&Path>,
+    ) -> Self {
+        let cursor_in = app.cursor_in();
+        let diagnostics = app.pane_diagnostics(pane);
+        let mut parts = app.pane_render(pane);
+        let buffer = parts.buffer;
+        let head = parts
+            .search
+            .and_then(Search::focus)
+            .unwrap_or(parts.selections[0].head);
+        let current_line = buffer.text().char_to_line(head);
+        let color_selection = (
+            parts.selections.len(),
+            parts
+                .selections
+                .iter()
+                .any(|selection| selection.head != selection.anchor),
+        );
+        let width = usize::from(rect.width);
+        let size = (width, usize::from(height));
+        let options = parts.options;
+        let viewport = if let Some((alignment, top)) = parts.aligned {
+            Viewport::build_aligned(
+                buffer,
+                parts.view,
+                size,
+                options,
+                head,
+                (alignment, top, pane),
+            )
         } else {
-            self.spans.push(Span {
-                text: text.into(),
-                style,
+            Viewport::build(
+                buffer,
+                parts.view,
+                size.0,
+                size.1,
+                options,
+                cursor_in,
+                Some(head),
+            )
+        };
+        let geometry = Geometry::new(&viewport, width);
+        let past_end = parts
+            .aligned
+            .is_none()
+            .then(|| past_end_row(geometry, width, parts.theme));
+        let highlights = parts.syntax.take().and_then(|syntax| {
+            let first = viewport.rows.first()?.index.line;
+            let last = viewport.rows.last()?.index.line;
+            syntax.highlights(buffer.text(), first..last + 1)
+        });
+        let painter = EditorRows::new(
+            &parts,
+            current_line,
+            highlights.as_deref().unwrap_or_default(),
+            diagnostics.as_deref(),
+        );
+        let reusable = previous.filter(|previous| previous.geometry == geometry);
+        let mut body: Vec<_> = (0..height).map(|_| None).collect();
+        for visual in &viewport.rows {
+            let previous = reusable.and_then(|previous| previous.find_cached(visual));
+            body[visual.screen_row] = Some(painter.row(visual, geometry, previous));
+        }
+        let blank = previous
+            .filter(|previous| previous.rect.width == rect.width)
+            .map_or_else(
+                || {
+                    let mut blank = Row::default();
+                    blank.spaces(width, Style::Plain);
+                    Rc::new(blank)
+                },
+                |previous| previous.blank.clone(),
+            );
+        let mut cursor = viewport
+            .cursor
+            .map(|(x, y)| (rect.x + x as u16, rect.y + y as u16));
+        let search = parts
+            .search
+            .filter(|_| height + 1 < rect.height)
+            .map(|search| {
+                let (row, x) = search_row(search, width);
+                cursor = Some((rect.x + x, rect.y + height));
+                row
             });
-        }
-        self.cells += cells;
-    }
-
-    fn spaces(&mut self, cells: usize, style: Style) {
-        self.push(&" ".repeat(cells), cells, style);
-    }
-
-    fn fill(&mut self, text: &str, width: usize, style: Style) -> usize {
-        let mut column = 0;
-        for glyph in text.graphemes(true) {
-            let cells = cell_width(glyph, column, 4);
-            if column + cells > width {
-                break;
-            }
-            self.glyph(glyph, cells, style, false);
-            column += cells;
-        }
-        self.spaces(width - column, style);
-        column
-    }
-
-    fn glyph(&mut self, glyph: &str, cells: usize, style: Style, clipped: bool) {
-        if glyph == "\t" || clipped {
-            self.spaces(cells, style);
-        } else if glyph.chars().any(char::is_control) {
-            self.push("�", cells, style);
-        } else if unicode_width::UnicodeWidthStr::width(glyph) == 0 {
-            self.push("◌", cells, style);
+        let column = buffer.cell_column(head);
+        let document_id = parts.document_id;
+        let scroll = if let Some((alignment, top)) = parts.aligned {
+            Some(ScrollPosition {
+                start: top,
+                visible: usize::from(height),
+                total: alignment.len,
+            })
         } else {
-            self.push(glyph, cells, style);
-        }
-    }
-
-    fn write(&self, out: &mut impl Write) -> io::Result<()> {
-        for span in &self.spans {
-            match span.style {
-                Style::Plain => {
-                    out.queue(SetAttribute(Attribute::Reset))?;
-                }
-                Style::Dim => {
-                    out.queue(SetAttribute(Attribute::Reset))?
-                        .queue(SetAttribute(Attribute::Dim))?;
-                }
-                Style::Reverse => {
-                    out.queue(SetAttribute(Attribute::Reset))?
-                        .queue(SetAttribute(Attribute::Reverse))?;
-                }
-                Style::SearchMatch | Style::SearchCurrent => {
-                    out.queue(SetAttribute(Attribute::Reset))?
-                        .queue(SetAttribute(Attribute::Underlined))?;
-                    if span.style == Style::SearchCurrent {
-                        out.queue(SetAttribute(Attribute::Reverse))?;
+            viewport
+                .rows
+                .first()
+                .zip(viewport.rows.last())
+                .map(|(first, last)| {
+                    // Subdivide logical lines without laying out off-screen lines.
+                    const LINE: usize = 1024;
+                    let start = first.index.line * LINE
+                        + first.index.segment * LINE / first.line.segments.len();
+                    let end = last.index.line * LINE
+                        + (last.index.segment + 1) * LINE / last.line.segments.len();
+                    ScrollPosition {
+                        start,
+                        visible: end.saturating_sub(start),
+                        total: buffer.text().len_lines() * LINE,
                     }
-                }
-                Style::Syntax(style) => style.write(out)?,
-            }
-            out.queue(Print(&span.text))?;
+                })
         }
-        out.queue(SetAttribute(Attribute::Reset))?;
-        Ok(())
+        .filter(|scroll| scroll.visible != 0 && scroll.visible < scroll.total);
+        let scroll_until = scroll.and_then(|scroll| {
+            let previous =
+                previous.filter(|old| old.document_id == document_id && old.rect == rect)?;
+            scroll.deadline(previous.scroll?, previous.scroll_until, now)
+        });
+        let scroll_rows = if let Some(scroll) = scroll.filter(|_| scroll_until.is_some()) {
+            scroll
+                .thumb(usize::from(height))
+                .map(|index| {
+                    let row = body[index].as_ref().map_or_else(
+                        || past_end.as_ref().unwrap_or(blank.as_ref()),
+                        |row| row.paint.as_ref(),
+                    );
+                    (index, row.with_scroll_thumb())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (status, status_hits) =
+            status_row(app, pane, (current_line, column), color_selection, width, cwd);
+        Self {
+            rect,
+            viewport,
+            geometry,
+            body,
+            past_end,
+            blank,
+            status,
+            status_hits,
+            search,
+            cursor,
+            document_id,
+            scroll,
+            scroll_until,
+            scroll_rows,
+        }
     }
-}
 
-#[derive(Default, PartialEq, Eq)]
-struct ScreenRow {
-    body: Rc<Row>,
-    popup: Option<(u16, Row)>,
+    fn find_cached(&self, visual: &VisibleRow) -> Option<&CachedRow> {
+        if let Some(row) = self.body.get(visual.screen_row).and_then(Option::as_ref)
+            && row.same_layout(visual)
+        {
+            return Some(row);
+        }
+        let index = self
+            .viewport
+            .rows
+            .binary_search_by_key(&visual.index, |row| row.index)
+            .ok()?;
+        self.body[self.viewport.rows[index].screen_row].as_ref()
+    }
+
+    fn row(&self, y: u16) -> &Row {
+        let row = usize::from(y - self.rect.y);
+        if let Some((first, _)) = self.scroll_rows.first()
+            && let Some((_, paint)) = row
+                .checked_sub(*first)
+                .and_then(|index| self.scroll_rows.get(index))
+        {
+            return paint;
+        }
+        if row + 1 == usize::from(self.rect.height) {
+            &self.status
+        } else if row == self.body.len() {
+            self.search.as_ref().unwrap_or(&self.blank)
+        } else {
+            self.body[row].as_ref().map_or_else(
+                || self.past_end.as_ref().unwrap_or_else(|| self.blank.as_ref()),
+                |cached| &cached.paint,
+            )
+        }
+    }
+
+    fn target(&self, x: u16, y: u16) -> HitTarget {
+        let x = usize::from(x - self.rect.x);
+        let y = usize::from(y - self.rect.y);
+        if y + 1 == usize::from(self.rect.height) {
+            HitTarget::Status(
+                self.status_hits
+                    .iter()
+                    .find(|(range, _)| range.contains(&x))
+                    .map(|(_, item)| *item),
+            )
+        } else if y >= self.body.len() {
+            HitTarget::Search
+        } else {
+            HitTarget::Editor(self.viewport.position_at(x, y))
+        }
+    }
 }
 
 struct Frame {
-    size: (u16, u16),
-    rows: Vec<ScreenRow>,
+    layout: ScreenLayout,
+    panes: [Option<PaneFrame>; 2],
+    popup: Option<Overlay>,
+    active: usize,
     cursor: Option<(u16, u16)>,
-    body_source: Option<BodySource>,
-    viewport: Viewport,
+    popup_scroll_until: Option<Instant>,
+    interactive_popup: bool,
 }
 
-struct BodySource {
-    geometry: BodyGeometry,
-    layouts: Vec<(VisualRow, Rc<LineLayout>)>,
-    highlights: Option<Rc<[Highlight]>>,
-    diagnostics: Option<Rc<Vec<Diagnostic>>>,
-}
-
-#[derive(PartialEq, Eq)]
-struct BodyGeometry {
-    relative_to: Option<usize>,
-    number_width: usize,
-    gutter: bool,
-    dirty: bool,
-    markers: bool,
-    text_width: usize,
-    left: usize,
-}
-
-impl BodySource {
-    fn matches(&self, other: &Self) -> bool {
-        self.geometry == other.geometry
-            && self.highlights == other.highlights
-            && match (&self.diagnostics, &other.diagnostics) {
-                (None, None) => true,
-                (Some(current), Some(previous)) => Rc::ptr_eq(current, previous),
-                _ => false,
+impl Frame {
+    fn build(app: &mut App, width: u16, height: u16, previous: Option<&Self>) -> Self {
+        let active = app.active_pane();
+        let now = Instant::now();
+        let cwd = std::env::current_dir().ok();
+        let layout = ScreenLayout::new(width, height, app.split(), active);
+        let mut editor_heights = layout
+            .panes
+            .map(|rect| rect.map_or(0, |rect| rect.height.saturating_sub(1)));
+        if app.search.is_some() && editor_heights[active] > 0 {
+            editor_heights[active] -= 1;
+        }
+        app.prepare_comparison(usize::from(editor_heights[active]));
+        let panes = std::array::from_fn(|pane| {
+            let rect = layout.panes[pane]?;
+            let old = previous.and_then(|previous| previous.panes[pane].as_ref());
+            Some(PaneFrame::build(
+                app,
+                pane,
+                rect,
+                editor_heights[pane],
+                old,
+                now,
+                cwd.as_deref(),
+            ))
+        });
+        let active_pane = panes[active].as_ref().unwrap();
+        // The active pane's editor area, where popups and notices are drawn.
+        let editor = Rect {
+            height: editor_heights[active],
+            ..active_pane.rect
+        };
+        let mut popup = app.popup.as_ref().and_then(|popup| {
+            let finder = matches!(popup, crate::app::Popup::List(list) if list.is_finder());
+            build_popup(
+                if finder {
+                    Rect { x: 0, y: 0, width, height: height.saturating_sub(1) }
+                } else {
+                    editor
+                },
+                app,
+                popup,
+                active_pane.cursor,
+            )
+        });
+        let interactive_popup = popup.is_some();
+        if popup.is_none() && app.popup.is_none() {
+            let diagnostic = app.search.is_none()
+                && app.diagnostic_options().popup
+                && active_pane.cursor.is_some();
+            popup = popup::corner_overlay(editor, app, active, diagnostic);
+        }
+        let popup_scroll_until = (|| {
+            let popup = popup.as_mut()?;
+            let (scroll, track) = popup.scroll.as_ref()?;
+            let previous = previous.filter(|old| old.active == active)?;
+            let old = previous.popup.as_ref()?;
+            let (old_scroll, old_track) = old.scroll.as_ref()?;
+            if popup.rect != old.rect || track != old_track {
+                return None;
             }
-            && self.layouts.len() == other.layouts.len()
-            && self
-                .layouts
-                .iter()
-                .zip(&other.layouts)
-                .all(|((old_index, old), (index, line))| {
-                    old_index == index && Rc::ptr_eq(old, line)
-                })
+            let until = scroll.deadline(*old_scroll, previous.popup_scroll_until, now)?;
+            for row in scroll.thumb(track.len()) {
+                let paint = &mut popup.rows[track.start + row].paint;
+                *paint = paint.with_scroll_thumb();
+            }
+            Some(until)
+        })();
+        let cursor = if app.popup.is_some() && !app.completing() {
+            popup.as_ref().and_then(|popup| popup.cursor)
+        } else {
+            active_pane.cursor
+        };
+        Self {
+            layout,
+            panes,
+            popup,
+            active,
+            cursor,
+            popup_scroll_until,
+            interactive_popup,
+        }
+    }
+
+    fn hit_at(&self, x: u16, y: u16) -> Option<Hit> {
+        if self.interactive_popup
+            && let Some(popup) = &self.popup
+            && popup.rect.contains(x, y)
+        {
+            return Some(Hit {
+                pane: self.active,
+                target: HitTarget::Popup(
+                    popup
+                        .menu_width
+                        .is_none_or(|width| x - popup.rect.x < width)
+                        .then(|| popup.rows[usize::from(y - popup.rect.y)].menu_index)
+                        .flatten(),
+                ),
+            });
+        }
+        self.panes.iter().enumerate().find_map(|(pane, frame)| {
+            let frame = frame.as_ref()?;
+            frame.rect.contains(x, y).then(|| Hit {
+                pane,
+                target: frame.target(x, y),
+            })
+        })
     }
 }
 
@@ -204,57 +526,168 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn position_at(&self, column: u16, row: u16) -> Option<usize> {
+    pub fn scroll_expiry(&self) -> Option<Instant> {
         let frame = self.previous.as_ref()?;
-        if row >= frame.size.1 - 1 || column >= frame.size.0 {
-            return None;
-        }
-        frame.viewport.position_at(column.into(), row.into())
+        frame
+            .panes
+            .iter()
+            .flatten()
+            .filter_map(|pane| pane.scroll_until)
+            .chain(frame.popup_scroll_until)
+            .min()
+    }
+    pub fn hit_at(&self, column: u16, row: u16) -> Option<Hit> {
+        self.previous.as_ref()?.hit_at(column, row)
     }
 
     pub fn draw(&mut self, out: &mut impl Write, app: &mut App) -> io::Result<()> {
         let (width, height) = terminal::size()?;
-        if width == 0 || height == 0 {
-            return Ok(());
+        if width < MIN_WIDTH || height < MIN_HEIGHT {
+            return self.draw_too_small(out, width, height);
         }
         let frame = Frame::build(app, width, height, self.previous.as_ref());
         let force = std::mem::take(&mut app.redraw);
         self.present(out, frame, force)
     }
 
+    /// Shows a short notice instead of panes when the terminal cannot hold a layout.
+    /// The next normal draw starts from a blank screen.
+    fn draw_too_small(&mut self, out: &mut impl Write, width: u16, height: u16) -> io::Result<()> {
+        self.previous = None;
+        out.queue(Hide)?
+            .queue(SetAttribute(Attribute::Reset))?
+            .queue(Clear(ClearType::All))?;
+        if width > 0 && height > 0 {
+            let message: String = "too small".chars().take(usize::from(width)).collect();
+            out.queue(MoveTo(0, 0))?;
+            write!(out, "{message}")?;
+        }
+        out.flush()
+    }
+
     fn present(&mut self, out: &mut impl Write, frame: Frame, force: bool) -> io::Result<()> {
         let previous = self
             .previous
             .as_ref()
-            .filter(|last| !force && last.size == frame.size);
-        if previous.is_none() {
+            .filter(|old| !force && old.layout == frame.layout);
+        let mut wrote = previous.is_none();
+        if wrote {
             out.queue(Hide)?
                 .queue(SetAttribute(Attribute::Reset))?
                 .queue(Clear(ClearType::All))?;
+            if let Some((divider, glyph)) = frame.layout.divider {
+                let width = usize::from(divider.width);
+                let mut row = Row::default();
+                row.push(&glyph.repeat(width), width, Style::Dim);
+                for y in divider.rows() {
+                    row.write(out, divider.x, y, 0..width)?;
+                }
+            }
         }
-        let mut wrote = previous.is_none();
-        for (index, row) in frame.rows.iter().enumerate() {
-            if previous.is_some_and(|last| last.rows[index] == *row) {
-                continue;
+        let mut touched_popup =
+            vec![false; frame.popup.as_ref().map_or(0, |popup| popup.rows.len())];
+        let old_popup = previous.and_then(|previous| previous.popup.as_ref());
+        if let Some((divider, glyph)) = frame.layout.divider
+            && let Some(old) = old_popup
+        {
+            let columns = divider.columns();
+            let width = usize::from(divider.width);
+            let mut row = Row::default();
+            row.push(&glyph.repeat(width), width, Style::Dim);
+            for y in divider.rows() {
+                if let Some(restore) =
+                    overlay_cover(Some(old), y).and_then(|cover| intersection(&cover, &columns))
+                {
+                    let new = overlay_cover(frame.popup.as_ref(), y);
+                    let left = new
+                        .as_ref()
+                        .map_or(restore.end, |cover| cover.start.min(restore.end));
+                    let right = new
+                        .as_ref()
+                        .map_or(restore.end, |cover| cover.end.max(restore.start));
+                    for range in [restore.start..left, right..restore.end] {
+                        if !range.is_empty() {
+                            row.write(
+                                out,
+                                divider.x,
+                                y,
+                                range.start - columns.start..range.end - columns.start,
+                            )?;
+                            wrote = true;
+                        }
+                    }
+                }
             }
-            let y = index as u16;
-            out.queue(MoveTo(0, y))?;
-            if previous.is_some() {
-                out.queue(SetAttribute(Attribute::Reset))?
-                    .queue(Clear(ClearType::CurrentLine))?;
-            }
-            row.body.write(out)?;
-            if let Some((x, popup)) = &row.popup {
-                out.queue(MoveTo(*x, y))?;
-                popup.write(out)?;
-            }
-            wrote = true;
         }
-        let last_cursor = previous.and_then(|last| last.cursor);
-        if frame.cursor != last_cursor || (wrote && frame.cursor.is_some()) {
+        for (index, pane) in frame.panes.iter().enumerate() {
+            let Some(pane) = pane else { continue };
+            let old_pane = previous.and_then(|old| old.panes[index].as_ref());
+            let columns = pane.rect.columns();
+            for y in pane.rect.rows() {
+                let row = pane.row(y);
+                let mut damage = old_pane.map_or(0..row.cells, |old| {
+                    let old = old.row(y);
+                    if std::ptr::eq(row, old) || row == old {
+                        0..0
+                    } else {
+                        row.damage(old)
+                    }
+                });
+                let new_cover = overlay_cover(frame.popup.as_ref(), y);
+                if let Some(old_cover) = overlay_cover(old_popup, y)
+                    && Some(&old_cover) != new_cover.as_ref()
+                    && let Some(restore) = intersection(&old_cover, &columns)
+                {
+                    let restore = restore.start - columns.start..restore.end - columns.start;
+                    damage = if damage.is_empty() {
+                        restore
+                    } else {
+                        damage.start.min(restore.start)..damage.end.max(restore.end)
+                    };
+                }
+                if damage.is_empty() {
+                    continue;
+                }
+                let written = row.write(out, pane.rect.x, y, damage)?;
+                wrote |= !written.is_empty();
+                if let Some(cover) = new_cover
+                    && intersection(
+                        &(written.start + columns.start..written.end + columns.start),
+                        &cover,
+                    )
+                    .is_some()
+                    && let Some(popup) = &frame.popup
+                {
+                    touched_popup[usize::from(y - popup.rect.y)] = true;
+                }
+            }
+        }
+        if let Some(popup) = &frame.popup {
+            for (index, y) in popup.rect.rows().enumerate() {
+                let row = &popup.rows[index].paint;
+                let old = old_popup
+                    .filter(|old| {
+                        old.rect.columns() == popup.rect.columns() && old.rect.rows().contains(&y)
+                    })
+                    .map(|old| &old.rows[usize::from(y - old.rect.y)].paint);
+                let damage = match old {
+                    Some(old) if !touched_popup[index] => {
+                        if row == old {
+                            0..0
+                        } else {
+                            row.damage(old)
+                        }
+                    }
+                    _ => 0..row.cells,
+                };
+                wrote |= !row.write(out, popup.rect.x, y, damage)?.is_empty();
+            }
+        }
+        let old_cursor = previous.and_then(|last| last.cursor);
+        if frame.cursor != old_cursor || (wrote && frame.cursor.is_some()) {
             if let Some((x, y)) = frame.cursor {
                 out.queue(MoveTo(x, y))?;
-                if last_cursor.is_none() {
+                if old_cursor.is_none() {
                     out.queue(Show)?;
                 }
             } else {
@@ -270,618 +703,511 @@ impl Renderer {
     }
 }
 
-impl Frame {
-    fn build(app: &mut App, width: u16, height: u16, previous: Option<&Self>) -> Self {
-        let cursor_in = app.cursor_in();
-        let diagnostics = app.diagnostics().map(|(_, items)| items);
-        let (buffer, view, options, syntax, search) = app.view_parts();
-        let focus = search.and_then(Search::focus);
-        let head = focus.unwrap_or(buffer.selections()[0].head);
-        let current_line = buffer.text().char_to_line(head);
-        let column = buffer.cell_column(head);
-        let edit_rows = height - 1 - u16::from(search.is_some() && height > 1);
-        let viewport = Viewport::build(
-            buffer,
-            view,
-            width.into(),
-            edit_rows.into(),
-            options,
-            cursor_in,
-            focus,
+fn overlay_cover(overlay: Option<&Overlay>, y: u16) -> Option<Range<usize>> {
+    let rect = overlay?.rect;
+    rect.rows().contains(&y).then(|| rect.columns())
+}
+
+fn intersection(left: &Range<usize>, right: &Range<usize>) -> Option<Range<usize>> {
+    let range = left.start.max(right.start)..left.end.min(right.end);
+    (!range.is_empty()).then_some(range)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        app::{List, Popup},
+        config::StatusItem,
+    };
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+
+    fn key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+        app.key(KeyEvent::new(code, modifiers));
+    }
+
+    /// A `ctrl+t` window command: split, focus, close, and the rest.
+    #[test]
+    fn spaces_and_tabs_show_as_marks_only_inside_selections() {
+        let mut app = App::for_tests(vec![]);
+        app.paste("a b\tc");
+        key(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        let row_text = |app: &mut App| {
+            let frame = Frame::build(app, 40, 5, None);
+            let pane = frame.panes[0].as_ref().unwrap();
+            pane.body[pane.viewport.rows[0].screen_row]
+                .as_ref()
+                .unwrap()
+                .paint
+                .plain_text()
+        };
+        assert!(row_text(&mut app).contains("a·b→c"));
+        key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        let plain = row_text(&mut app);
+        assert!(plain.contains("a b") && !plain.contains('·') && !plain.contains('→'));
+    }
+
+    /// The finder's bottom border shows whether hidden files are listed, and ctrl+. flips it.
+    #[test]
+    fn finder_footer_shows_the_hidden_toggle_state() {
+        let mut app = App::for_tests(vec![]);
+        key(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+        let footer = |app: &mut App| {
+            let frame = Frame::build(app, 80, 20, None);
+            let overlay = frame.popup.unwrap();
+            let texts: Vec<String> = overlay.rows.iter().map(|row| row.paint.plain_text()).collect();
+            texts.into_iter().last().unwrap_or_default()
+        };
+        assert!(footer(&mut app).contains("hidden: off · ctrl+."));
+        key(&mut app, KeyCode::Char('.'), KeyModifiers::CONTROL);
+        assert!(footer(&mut app).contains("hidden: on · ctrl+."));
+    }
+
+    /// Waits for the background diffs to finish, so the next frame shows their result.
+    fn settle_git(app: &mut App) {
+        for _ in 0..500 {
+            app.poll_git();
+            if !app.git_active() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("background diff did not finish");
+    }
+
+    fn pane_key(app: &mut App, ch: char) {
+        key(app, KeyCode::Char('t'), KeyModifiers::CONTROL);
+        key(app, KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+
+    #[test]
+    fn completion_stays_next_to_cursor_and_move_keys_select_candidates() {
+        let mut app = App::for_tests(vec![]);
+        app.paste("alpha\nalpine\nal\n");
+        key(&mut app, KeyCode::Home, KeyModifiers::CONTROL);
+        key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        key(&mut app, KeyCode::End, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Char('p'), KeyModifiers::NONE);
+        let frame = Frame::build(&mut app, 80, 10, None);
+        let cursor = frame.cursor.unwrap();
+        let popup = frame.popup.unwrap();
+        assert_eq!((popup.rect.x, popup.rect.y), (cursor.0, cursor.1 + 1));
+        // `[autocomplete] border = true` (default) adds frame edges as the first and last rows.
+        let last = popup.rows.len() - 1;
+        assert!(popup.rows.iter().enumerate().all(|(index, row)| {
+            row.menu_index.is_some() || index == 0 || index == last
+        }));
+        assert!(popup.rows[1..last].iter().all(|row| row.menu_index.is_some()));
+
+        let frame = Frame::build(&mut app, 80, 5, None);
+        let cursor = frame.cursor.unwrap();
+        let popup = frame.popup.unwrap();
+        assert_eq!(popup.rect.y + popup.rect.height, cursor.1);
+        key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.buffer().text().line(2), "alpine\n");
+    }
+
+    #[test]
+    fn notices_and_the_cursor_diagnostic_stack_at_the_top_right() {
+        // A named buffer is eligible for diagnostics.
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("diag.rs");
+        std::fs::write(&file, "alpha\nbeta\n").unwrap();
+        let mut app = App::for_tests(vec![file]);
+        key(&mut app, KeyCode::Home, KeyModifiers::CONTROL);
+        app.set_diagnostics_for_tests(vec![crate::lsp::Diagnostic {
+            range: 0..5,
+            severity: crate::lsp::Severity::Error,
+            message: "mismatched types, expected a string literal in this expression".into(),
+        }]);
+        // Ctrl+G then Tab is an unknown key sequence, which leaves a notice.
+        key(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+        key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        let frame = Frame::build(&mut app, 80, 12, None);
+        let overlay = frame.popup.unwrap();
+        // Both blocks sit at the right edge, and the notice is above the diagnostic.
+        assert_eq!((overlay.rect.x + overlay.rect.width, overlay.rect.y), (80, 0));
+        let texts: Vec<String> = overlay.rows.iter().map(|row| row.paint.plain_text()).collect();
+        let notice = texts.iter().position(|text| text.contains("Unknown key sequence"));
+        let diagnostic = texts.iter().position(|text| text.contains("mismatched"));
+        assert!(matches!((notice, diagnostic), (Some(n), Some(d)) if n < d));
+        // Each row spans the full box, so the blocks are right-aligned in it.
+        let width = usize::from(overlay.rect.width);
+        assert!(texts.iter().all(|text| text.chars().count() == width));
+        assert!(texts[diagnostic.unwrap()].starts_with(' '));
+    }
+
+    #[test]
+    fn undefined_followup_is_consumed_and_shows_a_non_modal_notice() {
+        let mut app = App::for_tests(vec![]);
+        app.paste("text");
+        key(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+        assert!(matches!(&app.popup, Some(Popup::Keys(keys)) if keys.title.ends_with("⌃G")));
+        key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.buffer().text().to_string(), "text");
+        assert!(app.popup.is_none());
+        assert_eq!(
+            app.notices().back().map(|notice| notice.text.as_str()),
+            Some("Unknown key sequence · ⌃G Tab")
         );
-        let highlights = syntax.and_then(|syntax| {
-            let first = viewport.rows.first()?.index.line;
-            let last = viewport.rows.last()?.index.line;
-            syntax.highlights(buffer.text(), first..last + 1)
-        });
-        let mut frame = Self {
-            size: (width, height),
-            rows: (0..height).map(|_| ScreenRow::default()).collect(),
-            cursor: viewport.cursor.map(|(x, y)| (x as u16, y as u16)),
-            body_source: None,
-            viewport,
-        };
-        let viewport = &frame.viewport;
-
-        let selections = if search.is_some() {
-            &[]
-        } else {
-            buffer.selections()
-        };
-        let mut ranges: Vec<_> = selections
-            .iter()
-            .map(|selection| selection.range())
-            .filter(|range| !range.is_empty())
-            .collect();
-        ranges.sort_unstable_by_key(|range| range.start);
-        let mut secondary: Vec<_> = selections
-            .iter()
-            .skip(1)
-            .map(|selection| selection.head)
-            .collect();
-        secondary.sort_unstable();
-        if search.is_none() && ranges.is_empty() && secondary.is_empty() {
-            frame.body_source = Some(BodySource {
-                geometry: BodyGeometry {
-                    relative_to: (options.line_numbers == LineNumbers::Relative)
-                        .then_some(current_line),
-                    number_width: viewport.number_width,
-                    gutter: viewport.gutter,
-                    dirty: buffer.dirty(),
-                    markers: viewport.markers,
-                    text_width: viewport.text_width,
-                    left: viewport.left,
-                },
-                layouts: viewport
-                    .rows
-                    .iter()
-                    .map(|row| (row.index, row.line.clone()))
-                    .collect(),
-                highlights: highlights.clone(),
-                diagnostics: diagnostics.clone(),
-            });
-        }
-        let reusable = previous.filter(|last| {
-            last.size == frame.size
-                && last
-                    .body_source
-                    .as_ref()
-                    .zip(frame.body_source.as_ref())
-                    .is_some_and(|(old, new)| old.matches(new))
-        });
-        if let Some(last) = reusable {
-            for (next, old) in frame
-                .rows
-                .iter_mut()
-                .zip(&last.rows)
-                .take(usize::from(edit_rows))
-            {
-                next.body = old.body.clone();
-            }
-        } else {
-            let paint = EditorRows {
-                buffer,
-                viewport,
-                current_line,
-                numbers: options.line_numbers,
-                ranges,
-                secondary,
-                highlights: highlights.as_deref().unwrap_or_default(),
-                search,
-                diagnostics: diagnostics.as_deref().map_or(&[], Vec::as_slice),
-            };
-            for (y, visual) in viewport.rows.iter().enumerate() {
-                frame.rows[y].body = Rc::new(paint.row(visual));
-            }
-        }
-
-        frame.rows[usize::from(edit_rows)].body =
-            Rc::new(status_row(app, current_line, column, width.into()));
-        if let Some(search) = app.search.as_ref() {
-            let y = height - 1;
-            let (row, cursor) = search_row(search, width.into());
-            frame.rows[usize::from(y)].body = Rc::new(row);
-            frame.cursor = Some((cursor, y));
-        }
-        if let Some(popup) = app.popup.as_ref() {
-            frame.cursor = draw_popup(&mut frame.rows[..usize::from(edit_rows)], app, popup, width);
-        }
-        frame
+        let frame = Frame::build(&mut app, 80, 12, None);
+        let notice = frame.popup.as_ref().unwrap();
+        assert_eq!(notice.rect.y, 0);
+        assert_eq!(notice.rect.x + notice.rect.width, 80);
+        assert!(!frame.interactive_popup);
+        key(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
+        assert_eq!(app.buffer().text().to_string(), "text!");
     }
-}
 
-fn search_row(search: &Search, width: usize) -> (Row, u16) {
-    let hint = if let Some(error) = &search.error {
-        error.clone()
-    } else {
-        let (picked, total) = search.counts();
-        format!("{picked}/{total} selected  ↵ Add  ⇧↵/⌃A All  Tab Skip  Esc Done")
-    };
-    let hint_width = hint.width() + 2;
-    let (input_width, hint) = if hint_width <= width.saturating_sub(12) {
-        (width - hint_width, hint)
-    } else {
-        let (picked, total) = search.counts();
-        let brief = if search.error.is_some() {
-            "Invalid regex".into()
-        } else {
-            format!("{picked}/{total}")
-        };
-        if brief.width() + 2 <= width.saturating_sub(9) {
-            (width - brief.width() - 2, brief)
-        } else {
-            (width, String::new())
-        }
-    };
-    let input = prompt_text(&search.input, input_width);
-    let mut row = Row::default();
-    let written = row.fill_aligned(&input, Some(&hint), width, Style::Plain);
-    (row, written.min(input_width - 1) as u16)
-}
+    #[test]
+    fn prefix_esc_cancels_silently_and_backspace_is_an_unknown_key() {
+        let mut app = App::for_tests(vec![]);
+        app.paste("text");
+        key(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+        key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.popup.is_none());
+        assert!(app.notices().is_empty());
+        assert_eq!(app.buffer().text().to_string(), "text");
+        key(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+        key(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(
+            app.notices().back().map(|notice| notice.text.as_str()),
+            Some("Unknown key sequence · ⌃G Backspace")
+        );
+    }
 
-fn status_row(app: &App, current_line: usize, column: usize, width: usize) -> Row {
-    let buffer = app.buffer();
-    let render = |items: &[StatusItem], full_path: bool| {
-        items
-            .iter()
-            .filter_map(|item| {
-                Some(match item {
-                    StatusItem::File | StatusItem::Path => {
-                        let name = buffer.path.as_ref().map_or_else(
-                            || "[scratch]".into(),
-                            |path| {
-                                if full_path && matches!(item, StatusItem::Path) {
-                                    path.to_string_lossy()
-                                } else {
-                                    path.file_name()
-                                        .unwrap_or(path.as_os_str())
-                                        .to_string_lossy()
-                                }
-                            },
-                        );
-                        let marker = if buffer.dirty() { " *" } else { "" };
-                        format!("{name}{marker}")
-                    }
-                    StatusItem::Pos => {
-                        let count = buffer.selections().len();
-                        let multi = if count > 1 {
-                            format!("  {count} cursors")
-                        } else {
-                            String::new()
-                        };
-                        format!("{}:{}{multi}", current_line + 1, column + 1)
-                    }
-                    StatusItem::IndentStyle => {
-                        let indent = buffer.indentation();
-                        format!(
-                            "{} {}",
-                            if indent.tabs { "Tab" } else { "Spc" },
-                            indent.width
-                        )
-                    }
-                    StatusItem::Palette => app.shortcut(Command::Palette)?.to_owned(),
-                    StatusItem::GotoPalette => {
-                        format!("{} Go to", app.shortcut(Command::GotoPalette)?)
-                    }
-                    StatusItem::Help => format!("{} Help", app.shortcut(Command::Help)?),
-                })
-            })
-            .collect::<Vec<_>>()
-    };
-    let (left_items, right_items) = app.status_items();
-    let render_left = |full_path| {
-        if app.message.is_empty() {
-            render(left_items, full_path).join("  ")
-        } else {
-            app.message.clone()
-        }
-    };
-    let path_requested = left_items
-        .iter()
-        .chain(right_items)
-        .any(|item| matches!(item, StatusItem::Path));
-    let mut left = render_left(path_requested);
-    let mut right_items_rendered = render(right_items, path_requested);
-    let mut right = right_items_rendered.join("  ");
-    let gap = |left: &str, right: &str| {
-        if left.is_empty() || right.is_empty() {
-            0
-        } else {
-            2
-        }
-    };
-    if path_requested && left.width() + gap(&left, &right) + right.width() > width {
-        left = render_left(false);
-        right_items_rendered = render(right_items, false);
+    #[test]
+    fn goto_line_prompt_moves_to_the_typed_line() {
+        let mut app = App::for_tests(vec![]);
+        app.paste("one\ntwo\nthree\n");
+        key(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+        key(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+        assert!(matches!(&app.popup, Some(Popup::Prompt(_))));
+        key(&mut app, KeyCode::Char('3'), KeyModifiers::NONE);
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.popup.is_none());
+        let buffer = app.buffer();
+        assert_eq!(buffer.text().char_to_line(buffer.selections()[0].head), 2);
     }
-    let mut remaining = right_items_rendered.as_slice();
-    let left_width = unicode_width::UnicodeWidthStr::width(left.as_str());
-    let gap = if left.is_empty() { 0 } else { 2 };
-    let mut right_width = remaining
-        .iter()
-        .map(|item| unicode_width::UnicodeWidthStr::width(item.as_str()))
-        .sum::<usize>()
-        + 2 * remaining.len().saturating_sub(1);
-    while remaining.len() > 1 && left_width + gap + right_width > width {
-        right_width -= unicode_width::UnicodeWidthStr::width(remaining[0].as_str()) + 2;
-        remaining = &remaining[1..];
-    }
-    right = remaining.join("  ");
-    let mut row = Row::default();
-    row.fill_aligned(&left, Some(&right), width, Style::Reverse);
-    row
-}
 
-struct EditorRows<'a> {
-    buffer: &'a Buffer,
-    viewport: &'a Viewport,
-    current_line: usize,
-    numbers: LineNumbers,
-    ranges: Vec<Range<usize>>,
-    secondary: Vec<usize>,
-    highlights: &'a [Highlight],
-    search: Option<&'a Search>,
-    diagnostics: &'a [Diagnostic],
-}
+    #[test]
+    fn find_navigates_matches_without_shifting_the_gutter() {
+        let mut app = App::for_tests(vec![]);
+        app.paste(&format!("match\n{}match", "line\n".repeat(10)));
+        key(&mut app, KeyCode::Home, KeyModifiers::CONTROL);
+        let initial = Frame::build(&mut app, 80, 11, None);
+        let geometry = initial.panes[0].as_ref().unwrap().geometry;
+        key(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+        app.paste("match");
+        let searching = Frame::build(&mut app, 80, 11, Some(&initial));
+        assert!(searching.panes[0].as_ref().unwrap().geometry == geometry);
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.search.as_ref().unwrap().counts(), (2, 2));
+        key(&mut app, KeyCode::Enter, KeyModifiers::SHIFT);
+        assert_eq!(app.search.as_ref().unwrap().counts(), (1, 2));
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.search.is_none());
+        // Esc selects the current match, which is the last "match" on line 11.
+        let start = app.buffer().text().line_to_char(11);
+        assert_eq!(app.buffer().selections()[0].anchor, start);
+        assert_eq!(app.buffer().selections()[0].head, start + 5);
+        assert!(app.buffer().has_selection());
+    }
 
-impl EditorRows<'_> {
-    fn row(&self, visual: &VisibleRow) -> Row {
-        let mut row = Row::default();
-        let viewport = self.viewport;
-        let line = &visual.line;
-        let line_number = visual.index.line;
-        let segment = visual.index.segment;
-        if viewport.gutter {
-            let mark = if segment == 0 {
-                self.buffer
-                    .line_diff()
-                    .and_then(|diff| diff.change_at(line_number))
-            } else {
-                None
-            };
-            let diagnostic = if segment == 0 {
-                let first = self
-                    .diagnostics
-                    .partition_point(|item| (item.range.start.line as usize) < line_number);
-                self.diagnostics[first..]
-                    .iter()
-                    .take_while(|diagnostic| diagnostic.range.start.line as usize == line_number)
-                    .map(|diagnostic| {
-                        match diagnostic.severity.unwrap_or(DiagnosticSeverity::ERROR) {
-                            DiagnosticSeverity::ERROR => (0, "E"),
-                            DiagnosticSeverity::WARNING => (1, "W"),
-                            DiagnosticSeverity::INFORMATION => (2, "I"),
-                            _ => (3, "H"),
-                        }
-                    })
-                    .min()
-            } else {
-                None
-            };
-            let symbol = diagnostic.map_or_else(
-                || match mark {
-                    Some(LineChange::Added) => "+",
-                    Some(LineChange::Modified) => "~",
-                    Some(LineChange::Deleted) => "−",
-                    None => " ",
-                },
-                |(_, symbol)| symbol,
-            );
-            row.push(symbol, 1, Style::Plain);
-        }
-        if viewport.number_width != 0 {
-            if segment == 0 {
-                let number = match self.numbers {
-                    LineNumbers::Relative => line_number.abs_diff(self.current_line),
-                    _ => line_number + 1,
-                };
-                row.push(
-                    &format!("{number:>width$} ", width = viewport.number_width),
-                    viewport.number_width + 1,
-                    Style::Dim,
-                );
-            } else {
-                row.spaces(viewport.number_width + 1, Style::Plain);
-            }
-        }
-        let left = viewport.left;
-        let right = left + viewport.text_width;
-        let last_segment = segment + 1 == line.segments.len();
-        if viewport.markers {
-            let left_mark = if segment != 0 {
-                "↪"
-            } else if left > 0 && !line.glyphs.is_empty() {
-                "‹"
-            } else {
-                " "
-            };
-            row.push(left_mark, 1, Style::Dim);
-        }
+    #[test]
+    fn scroll_thumbs_appear_on_movement_and_expire() {
+        let mut app = App::for_tests(vec![]);
+        app.paste(&"line\n".repeat(80));
+        key(&mut app, KeyCode::Home, KeyModifiers::CONTROL);
+        let initial = Frame::build(&mut app, 80, 12, None);
+        assert!(initial.panes[0].as_ref().unwrap().scroll_rows.is_empty());
+        key(&mut app, KeyCode::End, KeyModifiers::CONTROL);
+        let mut scrolled = Frame::build(&mut app, 80, 12, Some(&initial));
+        let pane = scrolled.panes[0].as_mut().unwrap();
+        assert!(!pane.scroll_rows.is_empty());
+        pane.scroll_until = Some(Instant::now());
+        let expired = Frame::build(&mut app, 80, 12, Some(&scrolled));
+        assert!(expired.panes[0].as_ref().unwrap().scroll_rows.is_empty());
 
-        let glyphs = &line.glyphs[line.segments[segment].clone()];
-        let begin = glyphs.partition_point(|glyph| glyph.column + glyph.width <= left);
-        let first_position = glyphs.get(begin).map_or(line.end, |glyph| glyph.position);
-        let mut selected = self
-            .ranges
-            .partition_point(|range| range.end <= first_position);
-        let mut syntax = self
-            .highlights
-            .partition_point(|highlight| highlight.range.end <= first_position);
-        let mut painted = 0;
-        for glyph in glyphs[begin..]
-            .iter()
-            .take_while(|glyph| glyph.column < right)
-        {
-            while self
-                .ranges
-                .get(selected)
-                .is_some_and(|range| range.end <= glyph.position)
-            {
-                selected += 1;
-            }
-            let highlighted = self
-                .ranges
-                .get(selected)
-                .is_some_and(|range| range.start < glyph.position + glyph.characters)
-                || self.secondary.binary_search(&glyph.position).is_ok();
-            while self
-                .highlights
-                .get(syntax)
-                .is_some_and(|highlight| highlight.range.end <= glyph.position)
-            {
-                syntax += 1;
-            }
-            let found = self.search.and_then(|search| {
-                search.style_at(glyph.position, glyph.position + glyph.characters)
-            });
-            let style = match found {
-                Some(MatchStyle::Current) => Style::SearchCurrent,
-                Some(MatchStyle::Picked) => Style::Reverse,
-                Some(MatchStyle::Preview) => Style::SearchMatch,
-                None if highlighted => Style::Reverse,
-                None => self
-                    .highlights
-                    .get(syntax)
-                    .filter(|highlight| highlight.range.start < glyph.position + glyph.characters)
-                    .map_or(Style::Plain, |highlight| Style::Syntax(highlight.style)),
-            };
-            let width = (glyph.column + glyph.width).min(right) - glyph.column.max(left);
-            row.glyph(
-                &line.text[glyph.bytes.clone()],
-                width,
-                style,
-                glyph.clipped || width != glyph.width,
-            );
-            painted += width;
+        key(&mut app, KeyCode::F(1), KeyModifiers::NONE);
+        let initial = Frame::build(&mut app, 80, 12, None);
+        for _ in 0..12 {
+            key(&mut app, KeyCode::Down, KeyModifiers::NONE);
         }
+        let mut scrolled = Frame::build(&mut app, 80, 12, Some(&initial));
+        assert!(scrolled.popup_scroll_until.is_some());
+        scrolled.popup_scroll_until = Some(Instant::now());
+        let expired = Frame::build(&mut app, 80, 12, Some(&scrolled));
+        assert!(expired.popup_scroll_until.is_none());
+    }
 
-        let end_cell = line.end_column(segment);
-        let search_end = self
-            .search
-            .and_then(|search| search.style_at(line.end, line.end + 1));
-        let line_end_highlighted = last_segment
-            && end_cell >= left
-            && end_cell <= right
-            && (self
-                .ranges
-                .get(self.ranges.partition_point(|range| range.end <= line.end))
-                .is_some_and(|range| range.contains(&line.end))
-                || self.secondary.binary_search(&line.end).is_ok()
-                || search_end.is_some());
-        let end_style = match search_end {
-            Some(MatchStyle::Current) => Style::SearchCurrent,
-            Some(MatchStyle::Preview) => Style::SearchMatch,
-            _ => Style::Reverse,
-        };
-        if painted < viewport.text_width && line_end_highlighted {
-            row.spaces(1, end_style);
-            painted += 1;
-        }
-        if viewport.markers {
-            row.spaces(viewport.text_width - painted, Style::Plain);
-            let mark = if !last_segment {
-                "↩"
-            } else if end_cell > right {
-                "›"
-            } else {
-                " "
-            };
-            let style = if line_end_highlighted && end_cell == right {
-                end_style
-            } else {
-                Style::Dim
-            };
-            row.push(mark, 1, style);
-        }
-        row
-    }
-}
-
-fn draw_popup(
-    screen: &mut [ScreenRow],
-    app: &App,
-    popup: &Popup,
-    screen_width: u16,
-) -> Option<(u16, u16)> {
-    let screen_rows = screen.len();
-    if screen_rows == 0 {
-        return None;
-    }
-    let goto = match popup {
-        Popup::Menu { kind, input, .. } => kind.goto_input(input),
-        _ => None,
-    };
-    let corner_width = match popup {
-        Popup::Keys(hints) => Some(
-            hints
-                .iter()
-                .map(|hint| hint.width() + 2)
-                .max()
-                .unwrap_or(0)
-                .max("Pending key sequence".width())
-                + 2,
-        ),
-        Popup::Text {
-            kind: Prompt::GotoLine,
-            ..
-        } => Some(28),
-        Popup::Menu {
-            kind: Menu::Goto { .. } | Menu::Buffers,
-            ..
-        } => match goto {
-            Some(GotoInput::Command(_)) => None,
-            Some(GotoInput::Line { file: "", .. }) => Some(28),
-            Some(GotoInput::Line { .. }) => Some(48),
-            _ => Some(56),
-        },
-        _ => None,
-    };
-    let margin = if corner_width.is_none() && screen_width >= 10 {
-        4
-    } else {
-        0
-    };
-    let width = (screen_width - margin).min(corner_width.unwrap_or(76).min(76) as u16);
-    let framed = width >= 6 && screen_rows >= 5;
-    let border = usize::from(framed);
-    let inner_width = usize::from(width) - 2 * border;
-    let x = if corner_width.is_some() {
-        screen_width - width
-    } else {
-        (screen_width - width) / 2
-    };
-    let y = if corner_width.is_some() {
-        0
-    } else {
-        (screen_rows / 5).min(screen_rows.saturating_sub(3 + 2 * border))
-    };
-    let space = screen_rows - y - 2 * border;
-    let mut rows = Vec::new();
-    let mut input_row = None;
-    let title = match popup {
-        Popup::Keys(_) => "Pending key sequence",
-        Popup::Text { kind, .. } => kind.label(),
-        Popup::Confirm(kind) => kind.label(),
-        Popup::Menu { kind, .. } => match goto {
-            Some(GotoInput::Command(_)) => "Command palette",
-            Some(GotoInput::Line { file: "", .. }) => "Go to line",
-            Some(GotoInput::Line { .. }) => "Go to file and line",
-            _ => kind.label(),
-        },
-    };
-    if !framed && (space > 1 || matches!(popup, Popup::Confirm(_))) {
-        rows.push((title.to_owned(), None, true));
-    }
-    match popup {
-        Popup::Keys(hints) => {
-            rows.extend(hints.iter().map(|hint| (format!(" {hint}"), None, false)));
-            rows.push((" Backspace  Cancel".into(), None, false));
-        }
-        Popup::Text { input, .. } => {
-            input_row = Some(rows.len());
-            rows.push((prompt_text(input, inner_width), None, false));
-        }
-        Popup::Confirm(kind) => {
-            let row = if matches!(kind, Confirm::CloseBuffer) {
-                " s  Save and close    y  Discard    Esc  Cancel"
-            } else {
-                " y  Confirm    Esc  Cancel"
-            };
-            rows.push((row.into(), None, false));
-        }
-        Popup::Menu {
-            kind,
-            input,
-            selected,
-        } => {
-            input_row = Some(rows.len());
-            let shown = match goto {
-                Some(GotoInput::Command(query)) => query,
-                _ => input,
-            };
-            rows.push((prompt_text(shown, inner_width), None, false));
-            let count = space.saturating_sub(rows.len()).min(10);
-            let items = app.menu_items(kind, input);
-            let no_matches = items.is_empty();
-            let first = selected.saturating_sub(count.saturating_sub(1));
-            rows.extend(items.into_iter().enumerate().skip(first).take(count).map(
-                |(index, item)| {
-                    (
-                        format!(" {}", item.text),
-                        item.shortcut.map(|shortcut| format!("{shortcut} ")),
-                        index == *selected,
-                    )
-                },
-            ));
-            if no_matches && !matches!(goto, Some(GotoInput::Line { file: "", .. })) {
-                rows.push((" No matches".into(), None, false));
-            }
-        }
-    }
-    let y = if corner_width.is_some() {
-        space - rows.len().min(space)
-    } else {
-        y
-    };
-    let rule = "─".repeat(inner_width);
-    if framed {
-        let mut row = Row::default();
-        let title = format!(" {title} ");
-        let title_width = title.width().min(inner_width - 2);
-        row.push("┌─", 2, Style::Plain);
-        row.fill(&title, title_width, Style::Plain);
-        let rest = inner_width - 1 - title_width;
-        row.push(&"─".repeat(rest), rest, Style::Plain);
-        row.push("┐", 1, Style::Plain);
-        screen[y].popup = Some((x, row));
-    }
-    let mut cursor = None;
-    let mut bottom = y + border;
-    for (index, (text, shortcut, selected)) in rows.into_iter().take(space).enumerate() {
-        let mut row = Row::default();
-        if framed {
-            row.push("│", 1, Style::Plain);
-        }
-        let written = row.fill_aligned(
-            &text,
-            shortcut.as_deref(),
-            inner_width,
-            if selected {
-                Style::Reverse
-            } else {
-                Style::Plain
+    fn mouse(app: &mut App, frame: &Frame, kind: MouseEventKind, column: u16, row: u16) {
+        app.mouse(
+            MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
             },
+            frame.hit_at(column, row),
         );
-        if framed {
-            row.push("│", 1, Style::Plain);
-        }
-        screen[bottom].popup = Some((x, row));
-        if input_row == Some(index) {
-            cursor = Some((
-                x + (border + written.min(inner_width - 1)) as u16,
-                bottom as u16,
-            ));
-        }
-        bottom += 1;
     }
-    if framed {
-        let mut row = Row::default();
-        row.push(&format!("└{rule}┘"), width.into(), Style::Plain);
-        screen[bottom].popup = Some((x, row));
-    }
-    cursor
-}
 
-fn prompt_text(input: &str, width: usize) -> String {
-    let mut cells = 0;
-    let mut start = input.len();
-    for (offset, glyph) in input.grapheme_indices(true).rev() {
-        let size = cell_width(glyph, 0, 4);
-        if cells + size > width.saturating_sub(3) {
-            break;
-        }
-        cells += size;
-        start = offset;
+    #[test]
+    fn split_keeps_cursor_state_and_does_not_scroll_the_other_pane() {
+        let mut app = App::for_tests(vec![]);
+        app.paste(&"sample row\n".repeat(30));
+        key(&mut app, KeyCode::Home, KeyModifiers::CONTROL);
+        pane_key(&mut app, '3');
+        let frame = Frame::build(&mut app, 81, 12, None);
+        let left = frame.panes[0].as_ref().unwrap();
+        let right = frame.panes[1].as_ref().unwrap();
+        assert_eq!(left.rect.height, 12);
+        assert_eq!(right.rect.height, 12);
+        mouse(
+            &mut app,
+            &frame,
+            MouseEventKind::Down(MouseButton::Left),
+            right.rect.x + 6,
+            2,
+        );
+        let right_caret = app.buffer().selections()[0].head;
+        assert!(right_caret > 0);
+        mouse(
+            &mut app,
+            &frame,
+            MouseEventKind::ScrollDown,
+            right.rect.x + 6,
+            2,
+        );
+        let frame = Frame::build(&mut app, 81, 12, Some(&frame));
+        assert_eq!(
+            frame.panes[0].as_ref().unwrap().viewport.rows[0].index.line,
+            0
+        );
+        assert_eq!(
+            frame.panes[1].as_ref().unwrap().viewport.rows[0].index.line,
+            3
+        );
+        pane_key(&mut app, 'o');
+        assert_eq!(app.buffer().selections()[0].head, 0);
+        app.paste("!");
+        pane_key(&mut app, 'o');
+        assert_eq!(app.buffer().selections()[0].head, right_caret + 1);
     }
-    format!("> {}", &input[start..])
+
+    #[test]
+    fn saved_diff_aligns_both_orientations_and_keeps_its_baseline_read_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("sample");
+        let unchanged = (0..18).map(|line| format!("{line}\n")).collect::<String>();
+        std::fs::write(&file, format!("start\n{unchanged}")).unwrap();
+        let mut app = App::for_tests(vec![file.clone()]);
+        key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        app.paste("inserted\n");
+        pane_key(&mut app, 'v');
+        settle_git(&mut app);
+        let frame = Frame::build(&mut app, 73, 11, None);
+        assert!(matches!(
+            frame.hit_at(8, 1).unwrap().target,
+            HitTarget::Editor(None)
+        ));
+        let left = frame.panes[0].as_ref().unwrap();
+        let right = frame.panes[1].as_ref().unwrap();
+        assert_eq!(left.viewport.rows[1].screen_row, 2);
+        assert_eq!(right.viewport.rows[2].screen_row, 2);
+        mouse(&mut app, &frame, MouseEventKind::ScrollDown, 8, 2);
+        let frame = Frame::build(&mut app, 73, 11, Some(&frame));
+        assert_eq!(
+            frame.panes[0].as_ref().unwrap().viewport.rows[0].index.line,
+            2
+        );
+        assert_eq!(
+            frame.panes[1].as_ref().unwrap().viewport.rows[0].index.line,
+            3
+        );
+
+        pane_key(&mut app, '2');
+        let frame = Frame::build(&mut app, 73, 11, Some(&frame));
+        let lower = frame.panes[1].as_ref().unwrap();
+        assert_eq!(lower.rect.y, 6);
+        assert_eq!(lower.viewport.rows[0].index.line, 3);
+        assert!(matches!(
+            frame.hit_at(8, 4).unwrap().target,
+            HitTarget::Status(_)
+        ));
+        assert!(matches!(
+            frame.hit_at(8, 10).unwrap().target,
+            HitTarget::Status(_)
+        ));
+        pane_key(&mut app, 'o');
+        app.paste("read-only");
+        assert!(!app.buffer().text().to_string().contains("read-only"));
+        pane_key(&mut app, 'o');
+        key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert_eq!(app.pane_buffer(0).text(), app.pane_buffer(1).text());
+        assert!(std::fs::read_to_string(file).unwrap().contains("inserted"));
+    }
+
+    #[test]
+    fn popup_dismissal_and_status_actions_use_the_pane_under_the_pointer() {
+        let mut app = App::for_tests(vec![]);
+        pane_key(&mut app, '2');
+        let frame = Frame::build(&mut app, 80, 19, None);
+        let status = frame.panes[1].as_ref().unwrap();
+        let (position, _) = status
+            .status_hits
+            .iter()
+            .find(|(_, item)| matches!(item, StatusItem::Pos))
+            .unwrap();
+        let status_y = status.rect.y + status.rect.height - 1;
+        mouse(
+            &mut app,
+            &frame,
+            MouseEventKind::Down(MouseButton::Left),
+            position.start as u16,
+            status_y,
+        );
+        assert_eq!(app.active_pane(), 1);
+        // The position item runs `nav:goto_line`, which asks for a line.
+        assert!(matches!(
+            app.popup,
+            Some(Popup::Prompt(crate::app::Prompt { kind: crate::app::PromptKind::GotoLine, .. }))
+        ));
+        let frame = Frame::build(&mut app, 80, 19, Some(&frame));
+        mouse(
+            &mut app,
+            &frame,
+            MouseEventKind::Down(MouseButton::Left),
+            0,
+            0,
+        );
+        assert!(app.popup.is_none());
+        assert_eq!(app.active_pane(), 1);
+
+        let frame = Frame::build(&mut app, 80, 19, Some(&frame));
+        mouse(
+            &mut app,
+            &frame,
+            MouseEventKind::Down(MouseButton::Left),
+            0,
+            8,
+        );
+        assert_eq!(app.active_pane(), 0);
+        assert!(matches!(
+            &app.popup,
+            Some(Popup::List(List { title, .. })) if title == "Switch buffer"
+        ));
+        let frame = Frame::build(&mut app, 80, 19, Some(&frame));
+        let popup = frame.popup.as_ref().unwrap();
+        let item = popup
+            .rows
+            .iter()
+            .position(|row| row.menu_index == Some(0))
+            .unwrap();
+        mouse(
+            &mut app,
+            &frame,
+            MouseEventKind::Down(MouseButton::Left),
+            popup.rect.x,
+            popup.rect.y + item as u16,
+        );
+        assert!(app.popup.is_none());
+    }
+
+    #[test]
+    fn whitespace_inside_a_selection_keeps_the_selection_style() {
+        let mut app = App::for_tests(vec![]);
+        app.paste("a b\tc");
+        key(&mut app, KeyCode::Home, KeyModifiers::CONTROL);
+        for _ in 0..5 {
+            key(&mut app, KeyCode::Right, KeyModifiers::SHIFT);
+        }
+        let frame = Frame::build(&mut app, 80, 6, None);
+        let spans = frame.panes[0].as_ref().unwrap().row(0).styled_spans();
+        // The marks are drawn in the selection style, so the whole selected run is one span.
+        // A whitespace color on the marks would split it.
+        assert!(
+            spans
+                .iter()
+                .any(|(text, style)| text.ends_with("a·b→c") && *style == Style::Reverse),
+            "{spans:?}"
+        );
+    }
+
+    /// Rows below the last line show `~` in the leftmost gutter column, and stay blank in
+    /// the text area.
+    #[test]
+    fn rows_below_the_last_line_show_a_tilde_in_the_gutter() {
+        let mut app = App::for_tests(vec![]);
+        app.paste("one\ntwo");
+        let frame = Frame::build(&mut app, 40, 6, None);
+        let pane = frame.panes[0].as_ref().unwrap();
+        let shown = pane.viewport.rows.len();
+        assert_eq!(shown, 2);
+        assert!(!pane.row(pane.rect.y).plain_text().starts_with('~'));
+        for y in shown..pane.body.len() {
+            let text = pane.row(pane.rect.y + y as u16).plain_text();
+            assert!(text.starts_with('~'), "{text:?}");
+            assert_eq!(text.trim_end(), "~", "{text:?}");
+        }
+    }
+
+    /// With no gutter columns, the `~` takes the first text column, after the marker column.
+    #[test]
+    fn the_tilde_goes_in_the_first_text_column_when_there_is_no_gutter() {
+        let theme = crate::config::Config::defaults().unwrap().theme;
+        let geometry = |gutter: bool, markers: bool| Geometry {
+            width: 6,
+            number_width: 0,
+            diagnostic_gutter: false,
+            diff_gutter: gutter,
+            markers,
+            text_width: 4,
+            left: 0,
+        };
+        assert_eq!(past_end_row(geometry(false, false), 6, &theme).plain_text(), "~     ");
+        assert_eq!(past_end_row(geometry(false, true), 6, &theme).plain_text(), " ~    ");
+        assert_eq!(past_end_row(geometry(true, false), 6, &theme).plain_text(), "~     ");
+        let styled = past_end_row(geometry(true, false), 6, &theme).styled_spans();
+        assert!(styled.iter().any(|(text, style)| text == "~" && *style != Style::Plain));
+    }
+
+    #[test]
+    fn editing_a_row_reuses_its_neighbors_and_emits_only_changed_cells() {
+        let mut app = App::for_tests(vec![]);
+        app.paste("unchanged above\nabc\nunchanged below");
+        key(&mut app, KeyCode::Home, KeyModifiers::CONTROL);
+        key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        let mut renderer = Renderer::default();
+        let mut output = Vec::new();
+        let old = Frame::build(&mut app, 80, 12, None);
+        renderer.present(&mut output, old, false).unwrap();
+        output.clear();
+        let frame = Frame::build(&mut app, 80, 12, renderer.previous.as_ref());
+        renderer.present(&mut output, frame, false).unwrap();
+        assert!(output.is_empty());
+
+        key(&mut app, KeyCode::Delete, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Char('Q'), KeyModifiers::SHIFT);
+        let old = renderer.previous.as_ref().unwrap();
+        let frame = Frame::build(&mut app, 80, 12, Some(old));
+        let before = old.panes[0].as_ref().unwrap();
+        let after = frame.panes[0].as_ref().unwrap();
+        assert!(std::ptr::eq(before.row(0), after.row(0)));
+        assert!(std::ptr::eq(before.row(2), after.row(2)));
+        assert_eq!(after.row(1).damage(before.row(1)), 7..8);
+        renderer.present(&mut output, frame, false).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains('Q'));
+        assert!(!output.contains("unchanged"));
+        assert!(!output.contains("\u{1b}[2J"));
+    }
 }

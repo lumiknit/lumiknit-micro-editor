@@ -1,5 +1,6 @@
 mod app;
 mod buffer;
+mod cli;
 mod config;
 mod diff;
 mod edit;
@@ -8,16 +9,24 @@ mod keymap;
 mod layout;
 mod lsp;
 mod navigation;
+mod pane;
+mod paths;
+mod popup;
 mod search;
 mod syntax;
+mod text;
+mod textobject;
+mod textutil;
 mod theme;
 mod ui;
 
 use app::App;
+use clap::Parser;
 use crossterm::{
     cursor::Show,
     event::{
-        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        EnableFocusChange, EnableMouseCapture,
         Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
         PushKeyboardEnhancementFlags,
     },
@@ -27,13 +36,10 @@ use crossterm::{
 };
 use std::{
     env,
-    ffi::OsStr,
-    io::{self, IsTerminal, Write},
-    path::{Path, PathBuf},
+    io::{self, Write},
     process::{Command, ExitCode},
     time::Duration,
 };
-use syntax::install::Store;
 
 #[derive(Default)]
 struct Terminal {
@@ -46,12 +52,22 @@ impl Terminal {
     fn enter() -> io::Result<Self> {
         terminal::enable_raw_mode()?;
         let mut terminal = Self::default();
-        execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
-        terminal.keyboard_enhanced = execute!(
+        execute!(
             io::stdout(),
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        )
-        .is_ok();
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            EnableFocusChange
+        )?;
+        // Only push flags the terminal reports it supports. The query needs raw mode.
+        // REPORT_ALTERNATE_KEYS is left off: crossterm 0.29 drops the alternate key
+        // data, so enabling it would not change any binding.
+        terminal.keyboard_enhanced = terminal::supports_keyboard_enhancement().unwrap_or(false)
+            && execute!(
+                io::stdout(),
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok();
+        keymap::set_keyboard_enhanced(terminal.keyboard_enhanced);
         Ok(terminal)
     }
 
@@ -84,6 +100,7 @@ impl Drop for Terminal {
         let _ = execute!(
             io::stdout(),
             DisableBracketedPaste,
+            DisableFocusChange,
             SetAttribute(Attribute::Reset),
             Show,
             LeaveAlternateScreen
@@ -93,153 +110,75 @@ impl Drop for Terminal {
 }
 
 fn main() -> ExitCode {
-    let mut arguments = env::args_os().skip(1).peekable();
-    if arguments
-        .peek()
-        .is_some_and(|first| first == "--help" || first == "-h")
-    {
-        println!(
-            "Usage: lu [--] [FILE ...]\n       lu --lsp-health [LANGUAGE|PATH]\n       lu --tree-sitter-list\n       lu --tree-sitter-update <LANGUAGE|all>"
-        );
-        return ExitCode::SUCCESS;
-    }
-    if arguments.peek().is_some_and(|first| {
-        first == "--tree-sitter-list" || first == "--tree-sitter-update" || first == "--lsp-health"
-    }) {
-        let flag = arguments.next().unwrap();
-        let target = arguments.next();
-        let result = match (flag.to_str(), target.as_deref(), arguments.next()) {
-            (Some("--lsp-health"), target, None) => lsp_health(target),
-            (Some("--lsp-health"), _, _) => Err("Usage: lu --lsp-health [LANGUAGE|PATH]".into()),
-            (Some("--tree-sitter-list"), None, None) => grammar_cli(None),
-            (Some("--tree-sitter-update"), Some(target), None) => target
-                .to_str()
-                .ok_or_else(|| "Use a UTF-8 grammar name".to_owned())
-                .and_then(|target| grammar_cli(Some(target))),
-            _ => {
-                Err("Usage: lu --tree-sitter-list or lu --tree-sitter-update <LANGUAGE|all>".into())
-            }
-        };
-        return match result {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("lu: {error}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-    if arguments.peek().is_some_and(|first| first == "--") {
-        arguments.next();
-    }
-    let paths = arguments.map(PathBuf::from).collect();
-    if let Err(error) = run(paths) {
-        eprintln!("lu: {error}");
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
+    match cli::Cli::parse().run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("lu: {error}");
+            ExitCode::FAILURE
+        }
     }
 }
 
-fn lsp_health(target: Option<&OsStr>) -> Result<(), String> {
-    let config = config::Config::load(&config::path())?;
-    let languages = &config.languages;
-    let current = env::current_dir().map_err(|error| error.to_string())?;
-    let (directory, language) = match target {
-        None => (current, None),
-        Some(target) => {
-            if let Some(language) = target.to_str().and_then(|name| languages.rule(name)) {
-                (current, Some(language))
-            } else {
-                let path = app::resolve_path(Path::new(target))?;
-                if path.is_dir() {
-                    (path, None)
-                } else {
-                    let rule = languages
-                        .identify(&path)
-                        .ok_or_else(|| format!("Unknown language for {}", path.display()))?;
-                    (
-                        path.parent().ok_or("Missing workspace path")?.to_owned(),
-                        Some(rule),
-                    )
-                }
-            }
-        }
-    };
-    let mut output = io::stdout().lock();
-    if let Some((language, rule)) = language
-        && rule.lsp.is_none()
-    {
-        return writeln!(output, "{language}\tno LSP configured")
-            .map_err(|error| error.to_string());
-    }
-    writeln!(
-        output,
-        "Language\tStatus\tServer\tCommand\tExecutable or reason\tRoot\tRoot marker"
-    )
-    .map_err(|error| error.to_string())?;
-    for (name, server) in languages
-        .lsp_rules()
-        .filter(|(name, _)| language.is_none_or(|(selected, _)| selected == *name))
-    {
-        let (root, marker) = server.root(&directory);
-        let marker = marker.unwrap_or("directory fallback");
-        if !server.enabled {
-            writeln!(
-                output,
-                "{name}\tdisabled\t-\t-\t-\t{}\t{marker}",
-                root.display()
-            )
-            .map_err(|error| error.to_string())?;
-            continue;
-        }
-        let mut selected = false;
-        for profile in &server.servers {
-            let (status, executable) = match lsp::resolve_executable(&profile.command[0], root) {
-                Ok(path) => {
-                    let status = if selected { "available" } else { "selected" };
-                    selected = true;
-                    (status, path.display().to_string())
-                }
-                Err(error) => ("missing", error),
-            };
-            let command =
-                serde_json::to_string(&profile.command).map_err(|error| error.to_string())?;
-            writeln!(
-                output,
-                "{name}\t{status}\t{}\t{command}\t{executable}\t{}\t{marker}",
-                profile.name,
-                root.display()
-            )
-            .map_err(|error| error.to_string())?;
-        }
-    }
-    Ok(())
-}
-
-fn grammar_cli(target: Option<&str>) -> Result<(), String> {
-    let config = config::Config::load(&config::path())?;
-    let store = Store::new();
-    match target {
-        Some(target) => store.update(&config.languages, target),
-        None => store.list(&config.languages, io::stdout().lock()),
-    }
-}
-
-fn run(paths: Vec<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err("an interactive terminal is required".into());
-    }
-    let mut app = App::new(paths)?;
+fn run(mut app: App) -> Result<(), cli::Error> {
     let mouse_supported = terminal_supports_mouse();
     let mut terminal = Terminal::enter()?;
     let mut output = io::stdout().lock();
     let mut renderer = ui::Renderer::default();
     'editor: while !app.quit {
         app.poll_lsp();
+        app.poll_git();
+        app.poll_shell();
+        app.poll_grep();
         terminal.update_mouse(&mut output, app.mouse_enabled(mouse_supported))?;
         renderer.draw(&mut output, &mut app)?;
-        while app.lsp_active() && !event::poll(Duration::from_millis(25))? {
-            if app.poll_lsp() {
+        loop {
+            let expiry = renderer
+                .scroll_expiry()
+                .into_iter()
+                .chain(app.notice_deadline())
+                .min()
+                .map(|time| time.saturating_duration_since(std::time::Instant::now()));
+            // Git, shell and grep results, and LSP responses that are awaited, are polled
+            // at a short tick. Other LSP traffic (mainly diagnostics) is only checked at a
+            // moderate tick: the reader thread cannot wake crossterm's poll, and a live
+            // server stays alive for the whole session, so a short tick would wake the
+            // editor needlessly while idle.
+            let spinning = app.lsp_progress_title().is_some();
+            let background = if app.git_active()
+                || app.shell_active()
+                || app.grep_active()
+                || app.lsp_busy()
+            {
+                Some(Duration::from_millis(25))
+            } else if spinning {
+                // The status line spinner animates only while a server is busy.
+                Some(Duration::from_millis(100))
+            } else if app.lsp_active() {
+                Some(Duration::from_millis(150))
+            } else {
+                None
+            };
+            let Some(wait) = expiry.into_iter().chain(background).min() else {
+                break;
+            };
+            if event::poll(wait)? {
+                break;
+            }
+            let lsp = app.poll_lsp();
+            let git = app.poll_git();
+            let shell = app.poll_shell();
+            let grep = app.poll_grep();
+            let expired = app.expire_notices();
+            if lsp
+                || git
+                || shell
+                || grep
+                || expired
+                || spinning
+                || renderer
+                    .scroll_expiry()
+                    .is_some_and(|time| time <= std::time::Instant::now())
+            {
                 continue 'editor;
             }
         }
@@ -247,9 +186,10 @@ fn run(paths: Vec<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
             Event::Key(key) if key.kind != KeyEventKind::Release => app.key(key),
             Event::Paste(text) => app.paste(&text),
             Event::Mouse(event) if terminal.mouse => {
-                app.mouse(event, renderer.position_at(event.column, event.row))
+                app.mouse(event, renderer.hit_at(event.column, event.row))
             }
             Event::Resize(_, _) => app.redraw = true,
+            Event::FocusGained => app.check_external_changes(),
             _ => {}
         }
     }

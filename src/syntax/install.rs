@@ -1,21 +1,27 @@
 use super::{
     config::{GrammarSource, Languages, validate_name},
     helix::HelixQueries,
+    query::{InstalledQuery, PreparedQuery, QUERY, load_query, prepare_query},
+    source::{checked, checkout_revision, inside, pinned_revision, visible_source},
 };
 use libloading::Library;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    cell::RefCell,
+    collections::{BTreeSet, HashMap},
     env, fs,
-    io::{self, IsTerminal, Write},
-    path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::Command,
+    rc::Rc,
 };
 use tempfile::TempDir;
 use tree_sitter::{LANGUAGE_VERSION, Language, MIN_COMPATIBLE_LANGUAGE_VERSION, Parser, Query};
 use tree_sitter_language::LanguageFn;
 
-const QUERY: &str = "highlights.scm";
+mod parallel;
+use parallel::{jobs_from_env, run_parallel};
+
 const MANIFEST: &str = "current.toml";
 
 #[derive(Serialize, Deserialize)]
@@ -29,21 +35,12 @@ struct Installed {
     helix_revision: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
-pub(super) struct InstalledQuery {
-    pub git: String,
-    pub commit: String,
-    pub source_object: Option<String>,
-    pub files: Vec<PathBuf>,
-}
-
-pub(super) struct PreparedQuery {
-    pub metadata: InstalledQuery,
-    pub body: String,
-}
-
 pub struct Store {
     root: PathBuf,
+    /// Grammars already loaded by this store, keyed by name and query override. Loading
+    /// dlopens the parser and compiles the query, which is too slow to repeat on every
+    /// buffer load.
+    loaded: RefCell<HashMap<(String, Option<PathBuf>), LoadedGrammar>>,
 }
 
 pub struct Grammar {
@@ -52,27 +49,29 @@ pub struct Grammar {
     _library: Library,
 }
 
+/// Shared handle to a loaded grammar. Cloning only bumps reference counts.
+#[derive(Clone)]
 pub struct LoadedGrammar {
-    pub query: Option<Query>,
-    pub grammar: Grammar,
+    pub query: Option<Rc<Query>>,
+    pub grammar: Rc<Grammar>,
 }
 
 impl Store {
-    pub fn new() -> Self {
-        let data = env::var_os("LUMIKNIT_DATA_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let base = env::var_os("XDG_DATA_HOME")
-                    .map(PathBuf::from)
-                    .or_else(|| {
-                        env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-                    })
-                    .unwrap_or_else(|| PathBuf::from("."));
-                base.join("lumiknit-editor")
-            });
-        Self {
-            root: data.join("tree-sitter"),
+    pub fn status(&self, name: &str, source: Option<&GrammarSource>) -> &'static str {
+        match self.manifest(name) {
+            Ok(Some(installed)) if self.bundle(name, &installed).is_ok() => match source {
+                Some(source) if source != &installed.source => "update available",
+                _ => "installed",
+            },
+            Ok(None) => "not installed",
+            _ => "broken",
         }
+    }
+    pub fn new() -> Result<Self, String> {
+        Ok(Self {
+            root: crate::paths::tree_sitter()?,
+            loaded: RefCell::default(),
+        })
     }
 
     pub fn list(&self, languages: &Languages, mut out: impl Write) -> Result<(), String> {
@@ -142,10 +141,15 @@ impl Store {
     }
 
     pub fn update(&self, languages: &Languages, target: &str) -> Result<(), String> {
-        let grammars: Vec<_> = if target == "all" {
+        // Installing replaces bundles on disk, so earlier cached loads may be stale.
+        self.loaded.borrow_mut().clear();
+        let grammars: Vec<_> = if matches!(target, "all" | "installed") {
             languages
                 .grammars
                 .iter()
+                .filter(|(name, _)| {
+                    target == "all" || self.root.join(name).join(MANIFEST).is_file()
+                })
                 .map(|(name, source)| (name.as_str(), source))
                 .collect()
         } else {
@@ -155,35 +159,52 @@ impl Store {
                 .ok_or_else(|| format!("Unknown Tree-sitter grammar: {target}"))?;
             vec![(target, source)]
         };
+        let jobs = jobs_from_env()?;
         let total = grammars.len();
         let helix = HelixQueries::new(languages);
-        let mut failures = Vec::new();
-        let mut installed_count = 0;
-        for (index, (name, source)) in grammars.into_iter().enumerate() {
+        // Fetch the shared Helix checkout once, before the workers start. After this, the
+        // workers only read from it.
+        if grammars.iter().any(|(name, _)| helix.has_queries(name)) {
+            // A failed fetch is cached and reported by each grammar that needs the queries.
+            let _ = helix.prefetch("Tree-sitter");
+        }
+        let root = self.root.as_path();
+        let helix = &helix;
+        let outcomes = run_parallel(grammars, jobs, |index, (name, source)| {
             let progress = format!("[{}/{total}] {name}", index + 1);
             eprintln!("{progress}: Checking installation");
-            match self.install(name, source, &helix, &progress) {
-                Ok((updated, installed)) => {
-                    installed_count += usize::from(updated);
-                    println!(
-                        "{name}: {} {} (ABI {}, {})",
-                        if updated { "installed" } else { "up to date" },
-                        installed.commit,
-                        installed.abi,
-                        if installed.query.is_some() {
-                            "highlights"
-                        } else {
-                            "no highlights query"
-                        }
-                    );
-                }
-                Err(error) => {
-                    eprintln!("{progress}: Failed: {error}");
-                    failures.push(name);
-                }
+            // Each job gets its own `Store`: the grammar cache is not thread-safe, and install
+            // only touches this grammar's directory.
+            let store = Store {
+                root: root.to_path_buf(),
+                loaded: RefCell::default(),
+            };
+            let result = store.install(name, source, helix, &progress);
+            match &result {
+                Ok((updated, installed)) => println!(
+                    "{name}: {} {} (ABI {}, {})",
+                    if *updated { "installed" } else { "up to date" },
+                    installed.commit,
+                    installed.abi,
+                    if installed.query.is_some() {
+                        "highlights"
+                    } else {
+                        "no highlights query"
+                    }
+                ),
+                Err(error) => eprintln!("{progress}: Failed: {error}"),
+            }
+            (name, result)
+        });
+        let mut failures = Vec::new();
+        let mut installed_count = 0;
+        for (name, result) in outcomes {
+            match result {
+                Ok((updated, _)) => installed_count += usize::from(updated),
+                Err(_) => failures.push(name),
             }
         }
-        if target == "all" {
+        if matches!(target, "all" | "installed") {
             let failed = failures.len();
             let up_to_date = total - installed_count - failed;
             eprintln!(
@@ -200,7 +221,28 @@ impl Store {
         }
     }
 
+    /// Loads an installed grammar and its highlight query. The result is cached, so later
+    /// loads of the same grammar and override share the parser and compiled query.
     pub fn load(
+        &self,
+        name: &str,
+        query_override: Option<&Path>,
+    ) -> Result<Option<LoadedGrammar>, String> {
+        let key = (name.to_owned(), query_override.map(Path::to_path_buf));
+        let cached = self.loaded.borrow().get(&key).cloned();
+        if let Some(loaded) = cached {
+            return Ok(Some(loaded));
+        }
+        let Some(loaded) = self.load_fresh(name, query_override)? else {
+            return Ok(None);
+        };
+        self.loaded.borrow_mut().insert(key, loaded.clone());
+        Ok(Some(loaded))
+    }
+
+    /// Like `load`, but reads the manifest, library and query from disk again and does not
+    /// cache the result. Used while installing, when the bundle may change.
+    fn load_fresh(
         &self,
         name: &str,
         query_override: Option<&Path>,
@@ -213,18 +255,38 @@ impl Store {
         let query_path = query_override
             .map(Path::to_path_buf)
             .or_else(|| installed.query.as_ref().map(|_| dir.join(QUERY)));
-        let query = query_path
-            .as_deref()
-            .map(|path| load_query(&grammar.language, path))
-            .transpose()?;
-        Ok(Some(LoadedGrammar { query, grammar }))
+        let bundled = match name {
+            "go" => Some(include_str!("../../runtime/queries/go.scm")),
+            "rust" => Some(include_str!("../../runtime/queries/rust.scm")),
+            "toml" => Some(include_str!("../../runtime/queries/toml.scm")),
+            _ => None,
+        };
+        let use_bundled = query_override.is_none()
+            && installed.source.query.is_none()
+            && installed.source.highlights.is_none()
+            && installed.helix_revision.is_none();
+        let query = if use_bundled
+            && let Some(body) = bundled
+            && let Ok(query) = Query::new(&grammar.language, body)
+        {
+            Some(query)
+        } else {
+            query_path
+                .as_deref()
+                .map(|path| load_query(&grammar.language, path))
+                .transpose()?
+        };
+        Ok(Some(LoadedGrammar {
+            query: query.map(Rc::new),
+            grammar: Rc::new(grammar),
+        }))
     }
 
     fn install(
         &self,
         name: &str,
         source: &GrammarSource,
-        helix: &HelixQueries<'_>,
+        helix: &HelixQueries,
         progress: &str,
     ) -> Result<(bool, Installed), String> {
         validate_name(name)?;
@@ -241,12 +303,9 @@ impl Store {
                     pinned_revision(&query.rev, &old.commit, old.source_object.as_deref())
                 })
             })
-            && let Ok(Some(loaded)) = self.load(name, None)
+            && let Ok(Some(loaded)) = self.load_fresh(name, None)
         {
-            if explicit_query
-                || installed.helix_revision.as_deref() == Some(helix.revision())
-                || (installed.query.is_some() && installed.helix_revision.is_none())
-            {
+            if explicit_query || installed.helix_revision.as_deref() == Some(helix.revision()) {
                 return Ok((false, installed));
             }
             return self.refresh_query(name, installed, &loaded.grammar.language, helix, progress);
@@ -282,22 +341,32 @@ impl Store {
             eprintln!("{progress}: Looking for highlights in the parser source");
         }
 
-        let original = prepare_query(work.path(), &checkout, &parser_root, name, source, &commit)
-            .and_then(|query| {
-                if let Some(query) = &query {
-                    Query::new(&grammar.language, &query.body)
-                        .map_err(|error| format!("{}: {error}", query.metadata.file_list()))?;
+        let (preferred, helix_revision) = if explicit_query {
+            (None, None)
+        } else {
+            helix_fallback(helix, name, &grammar.language, progress)
+        };
+        let original = || {
+            prepare_query(work.path(), &checkout, &parser_root, name, source, &commit).and_then(
+                |query| {
+                    if let Some(query) = &query {
+                        Query::new(&grammar.language, &query.body)
+                            .map_err(|error| format!("{}: {error}", query.metadata.file_list()))?;
+                    }
+                    Ok(query)
+                },
+            )
+        };
+        let query = match preferred {
+            Some(query) => Some(query),
+            None => match original() {
+                Ok(query) => query,
+                Err(error) if explicit_query => return Err(error),
+                Err(error) => {
+                    eprintln!("{progress}: Parser source highlights are incompatible: {error}");
+                    None
                 }
-                Ok(query)
-            });
-        let (query, helix_revision) = match original {
-            Ok(Some(query)) => (Some(query), None),
-            Ok(None) => helix_fallback(helix, name, &grammar.language, progress),
-            Err(error) if explicit_query => return Err(error),
-            Err(error) => {
-                eprintln!("{progress}: Parser source highlights are incompatible: {error}");
-                helix_fallback(helix, name, &grammar.language, progress)
-            }
+            },
         };
         drop(grammar);
 
@@ -319,13 +388,13 @@ impl Store {
         name: &str,
         mut installed: Installed,
         language: &Language,
-        helix: &HelixQueries<'_>,
+        helix: &HelixQueries,
         progress: &str,
     ) -> Result<(bool, Installed), String> {
         eprintln!("{progress}: Reusing installed parser {}", installed.commit);
         let (query, checked_revision) = helix_fallback(helix, name, language, progress);
         let Some(query) = query else {
-            if installed.query.is_none() && checked_revision.is_some() {
+            if checked_revision.is_some() {
                 installed.helix_revision = checked_revision;
                 installed = self.publish(name, installed, None)?;
             }
@@ -446,83 +515,6 @@ fn load_library(path: &Path, symbol: &str) -> Result<Grammar, String> {
     Ok(grammar)
 }
 
-fn load_query(language: &Language, path: &Path) -> Result<Query, String> {
-    let text = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    Query::new(language, &text).map_err(|error| format!("{}: {error}", path.display()))
-}
-
-fn pinned_revision(requested: &str, commit: &str, object: Option<&str>) -> bool {
-    requested.eq_ignore_ascii_case(commit)
-        || object.is_some_and(|object| requested.eq_ignore_ascii_case(object))
-}
-
-fn checkout_revision(
-    path: &Path,
-    git: &str,
-    rev: &str,
-) -> Result<(String, Option<String>), String> {
-    fs::create_dir(path).map_err(|error| error.to_string())?;
-    checked(
-        Command::new("git")
-            .arg("-C")
-            .arg(path)
-            .args(["init", "--quiet"]),
-    )?;
-    let mut fetch = Command::new("git");
-    fetch.arg("-C").arg(path).arg("fetch");
-    let visible = visible_source(git);
-    if io::stderr().is_terminal() && visible == git {
-        let status = fetch
-            .args(["--progress", "--depth=1", "--", git, rev])
-            .stdout(Stdio::null())
-            .status()
-            .map_err(|error| format!("git fetch: {error}"))?;
-        if !status.success() {
-            return Err(format!("git fetch: {status}"));
-        }
-    } else {
-        checked(fetch.args(["--quiet", "--depth=1", "--", git, rev]))
-            .map_err(|error| error.replace(git, &visible))?;
-    }
-    checked(Command::new("git").arg("-C").arg(path).args([
-        "checkout",
-        "--quiet",
-        "--detach",
-        "FETCH_HEAD",
-    ]))?;
-    let revisions =
-        checked(
-            Command::new("git")
-                .arg("-C")
-                .arg(path)
-                .args(["rev-parse", "HEAD", "FETCH_HEAD"]),
-        )?;
-    let mut revisions = revisions.lines();
-    let commit = revisions
-        .next()
-        .ok_or_else(|| "git did not report a checkout commit".to_owned())?;
-    // FETCH_HEAD preserves an annotated tag object; HEAD is its peeled commit.
-    let object = revisions
-        .next()
-        .filter(|&object| object != commit)
-        .map(str::to_owned);
-    Ok((commit.to_owned(), object))
-}
-
-fn visible_source(source: &str) -> String {
-    if let Some((scheme, rest)) = source.split_once("://") {
-        let rest = rest.split(['?', '#']).next().unwrap_or_default();
-        let authority_end = rest.find('/').unwrap_or(rest.len());
-        let authority = &rest[..authority_end];
-        let host = authority
-            .rsplit_once('@')
-            .map_or(authority, |(_, host)| host);
-        format!("{scheme}://{host}{}", &rest[authority_end..])
-    } else {
-        source.to_owned()
-    }
-}
-
 fn compile_parser(root: &Path, work: &Path, library: &Path) -> Result<(), String> {
     let src = root.join("src");
     let mut files = vec![src.join("parser.c")];
@@ -538,8 +530,8 @@ fn compile_parser(root: &Path, work: &Path, library: &Path) -> Result<(), String
             .map(|name| src.join(name))
             .find(|path| path.is_file()),
     );
-    let cc = env::var_os("CC").unwrap_or_else(|| "cc".into());
-    let cxx = env::var_os("CXX").unwrap_or_else(|| "c++".into());
+    let cc = toolchain("CC", "cc")?;
+    let cxx = toolchain("CXX", "c++")?;
     let mut objects = Vec::new();
     let mut cpp = false;
     for (index, file) in files.iter().enumerate() {
@@ -548,7 +540,7 @@ fn compile_parser(root: &Path, work: &Path, library: &Path) -> Result<(), String
         cpp |= !c;
         let compiler = if c { &cc } else { &cxx };
         checked(
-            Command::new(compiler)
+            tool(compiler)
                 .args(["-O2", "-fPIC", "-c", "-I"])
                 .arg(&src)
                 .arg(file)
@@ -564,7 +556,7 @@ fn compile_parser(root: &Path, work: &Path, library: &Path) -> Result<(), String
         "-shared"
     };
     checked(
-        Command::new(linker)
+        tool(linker)
             .arg(shared)
             .args(objects)
             .arg("-o")
@@ -573,76 +565,35 @@ fn compile_parser(root: &Path, work: &Path, library: &Path) -> Result<(), String
     Ok(())
 }
 
-fn prepare_query(
-    work: &Path,
-    checkout: &Path,
-    parser_root: &Path,
-    name: &str,
-    source: &GrammarSource,
-    commit: &str,
-) -> Result<Option<PreparedQuery>, String> {
-    let (root, git, commit, source_object, files) = if let Some(query) = &source.query {
-        let checkout = work.join("query");
-        let (revision, object) = checkout_revision(&checkout, &query.git, &query.rev)?;
-        (
-            checkout,
-            query.git.clone(),
-            revision,
-            object,
-            vec![query.path.clone()],
-        )
-    } else if let Some(highlights) = &source.highlights {
-        (
-            parser_root.to_path_buf(),
-            source.git.clone(),
-            commit.to_owned(),
-            None,
-            vec![highlights.clone()],
-        )
-    } else {
-        let Some((root, files)) = discover_query(checkout, parser_root, name) else {
-            return Ok(None);
-        };
-        (root, source.git.clone(), commit.to_owned(), None, files)
-    };
-    let mut combined = String::new();
-    for path in &files {
-        let path = inside(&root, path)?;
-        combined.push_str(
-            &fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?,
-        );
-        combined.push('\n');
+/// Reads a compiler override such as `CC="zig cc"`. The value is split on whitespace, and
+/// shell quoting is not supported.
+fn toolchain(var: &str, default: &str) -> Result<Vec<String>, String> {
+    match env::var(var) {
+        Ok(value) => Ok(split_toolchain(&value, default)),
+        Err(env::VarError::NotPresent) => Ok(split_toolchain("", default)),
+        Err(error) => Err(format!("{var}: {error}")),
     }
-    let root = fs::canonicalize(root).map_err(|error| error.to_string())?;
-    let checkout = fs::canonicalize(checkout).map_err(|error| error.to_string())?;
-    let files = if let Ok(relative) = root.strip_prefix(checkout) {
-        files.into_iter().map(|path| relative.join(path)).collect()
-    } else {
-        files
-    };
-    Ok(Some(PreparedQuery {
-        metadata: InstalledQuery {
-            git,
-            commit,
-            source_object,
-            files,
-        },
-        body: combined,
-    }))
 }
 
-impl InstalledQuery {
-    fn file_list(&self) -> String {
-        self.files
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
+/// Splits a toolchain command into program and leading arguments. Blank input uses `default`.
+fn split_toolchain(value: &str, default: &str) -> Vec<String> {
+    let words: Vec<String> = value.split_whitespace().map(str::to_owned).collect();
+    if words.is_empty() {
+        vec![default.to_owned()]
+    } else {
+        words
     }
+}
+
+/// Builds a command from a toolchain vector produced by `toolchain`.
+fn tool(words: &[String]) -> Command {
+    let mut command = Command::new(&words[0]);
+    command.args(&words[1..]);
+    command
 }
 
 fn helix_fallback(
-    helix: &HelixQueries<'_>,
+    helix: &HelixQueries,
     name: &str,
     language: &Language,
     progress: &str,
@@ -674,101 +625,16 @@ fn write_query(
     Ok(Some(query.metadata))
 }
 
-fn discover_query(
-    checkout: &Path,
-    parser_root: &Path,
-    name: &str,
-) -> Option<(PathBuf, Vec<PathBuf>)> {
-    for root in [parser_root, checkout] {
-        if let Ok(contents) = fs::read_to_string(root.join("tree-sitter.json"))
-            && let Ok(metadata) = serde_json::from_str::<serde_json::Value>(&contents)
-            && let Some(grammars) = metadata["grammars"].as_array()
-            && let Some(grammar) = grammars
-                .iter()
-                .find(|grammar| grammar["name"].as_str() == Some(name))
-                .or_else(|| (grammars.len() == 1).then(|| &grammars[0]))
-        {
-            let value = &grammar["highlights"];
-            let files: Vec<PathBuf> = match value {
-                serde_json::Value::String(path) => vec![path.into()],
-                serde_json::Value::Array(paths) => paths
-                    .iter()
-                    .filter_map(|path| path.as_str().map(PathBuf::from))
-                    .collect(),
-                _ => Vec::new(),
-            };
-            if !files.is_empty() && files.iter().all(|path| root.join(path).is_file()) {
-                return Some((root.to_path_buf(), files));
-            }
-        }
-    }
-    for root in [parser_root, checkout] {
-        let conventional = PathBuf::from("queries").join(QUERY);
-        if root.join(&conventional).is_file() {
-            return Some((root.to_path_buf(), vec![conventional]));
-        }
-    }
-    None
-}
-
-fn inside(root: &Path, relative: &Path) -> Result<PathBuf, String> {
-    if relative
-        .components()
-        .all(|component| matches!(component, Component::CurDir | Component::Normal(_)))
-    {
-        let path = root.join(relative);
-        let real =
-            fs::canonicalize(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-        let root = fs::canonicalize(root).map_err(|error| error.to_string())?;
-        if real.starts_with(root) {
-            return Ok(real);
-        }
-    }
-    Err(format!(
-        "Invalid path inside Tree-sitter source: {}",
-        relative.display()
-    ))
-}
-
-pub(super) fn checked(command: &mut Command) -> Result<String, String> {
-    let tool = command.get_program().to_string_lossy().into_owned();
-    let output = command
-        .output()
-        .map_err(|error| format!("{tool}: {error}"))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(format!("{tool}: {} {}", output.status, stderr.trim()))
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::split_toolchain;
 
     #[test]
-    fn declared_queries_override_the_conventional_file_and_fall_back_if_missing() {
-        let source = tempfile::tempdir().unwrap();
-        let root = source.path();
-        let parser = root.join("parser");
-        fs::create_dir_all(parser.join("queries")).unwrap();
-        fs::write(parser.join("queries/highlights.scm"), "default").unwrap();
-        fs::write(root.join("custom.scm"), "declared").unwrap();
-        fs::write(
-            root.join("tree-sitter.json"),
-            r#"{"grammars":[{"name":"rust","highlights":["custom.scm"]}]}"#,
-        )
-        .unwrap();
-
-        assert_eq!(
-            discover_query(root, &parser, "rust"),
-            Some((root.to_path_buf(), vec!["custom.scm".into()]))
-        );
-        fs::remove_file(root.join("custom.scm")).unwrap();
-        assert_eq!(
-            discover_query(root, &parser, "rust"),
-            Some((parser, vec!["queries/highlights.scm".into()]))
-        );
+    fn splits_compiler_overrides_on_whitespace() {
+        assert_eq!(split_toolchain("zig cc", "cc"), ["zig", "cc"]);
+        assert_eq!(split_toolchain("  ccache   clang ", "cc"), ["ccache", "clang"]);
+        assert_eq!(split_toolchain("gcc", "cc"), ["gcc"]);
+        assert_eq!(split_toolchain("", "c++"), ["c++"]);
+        assert_eq!(split_toolchain("   ", "c++"), ["c++"]);
     }
 }

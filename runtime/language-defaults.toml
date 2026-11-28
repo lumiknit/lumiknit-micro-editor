@@ -1,51 +1,135 @@
+# Built-in editing defaults. `[default]` applies to every language. A table named after a
+# language applies to that language only. Override any of them under [languages.default]
+# or [languages.NAME] in config.toml. Layers merge in this order: this file's [default],
+# the user's [languages.default], this file's [NAME], the user's [languages.NAME].
+# Arrays such as auto_pairs replace the earlier value instead of merging with it.
+#
+# indent_style: auto | tabs | spaces. Unset means spaces with tab_size 4.
+# tab_size: positive display and indentation width. Unset keeps the detected width in auto mode.
+# auto_pairs: array of two-character pairs. [] disables pairing.
+# comment: line comment token, toggled by edit:toggle_comment.
+# block_comment: [open, close] delimiters, used when the language has no comment token.
+
+[default]
+auto_pairs = ["()", "[]", "{}", "\"\"", "''"]
+auto_indent = true
+trim_trailing_whitespace = false # Remove trailing spaces and tabs on every line when saving.
+ensure_final_newline = false     # End the file with a line break when saving.
+format_on_save = false           # Run the formatter first. Save waits for it; a failure still saves.
+
 [go]
 indent_style = "tabs"
 auto_pairs = ["()", "[]", "{}", '""', "''", "``"]
+comment = "//"
+block_comment = ["/*", "*/"]
 
 [make]
 indent_style = "tabs"
+comment = "#"
 
 [python]
 auto_pairs = ["()", "[]", "{}", '""', "''"]
+comment = "#"
 
 [javascript]
 auto_pairs = ["()", "[]", "{}", '""', "''", "``"]
+comment = "//"
+block_comment = ["/*", "*/"]
 
 [jsx]
 auto_pairs = ["()", "[]", "{}", '""', "''", "``"]
+comment = "//"
+block_comment = ["/*", "*/"]
 
 [typescript]
 auto_pairs = ["()", "[]", "{}", '""', "''", "``"]
+comment = "//"
+block_comment = ["/*", "*/"]
 
 [tsx]
 auto_pairs = ["()", "[]", "{}", '""', "''", "``"]
+comment = "//"
+block_comment = ["/*", "*/"]
 
 [bash]
 auto_pairs = ["()", "[]", "{}", '""', "''"]
+comment = "#"
 
 [ruby]
 auto_pairs = ["()", "[]", "{}", '""', "''"]
+comment = "#"
 
 [lua]
 auto_pairs = ["()", "[]", "{}", '""', "''"]
+comment = "--"
+block_comment = ["--[[", "]]"]
 
 [c]
 auto_pairs = ["()", "[]", "{}", '""', "''"]
+comment = "//"
+block_comment = ["/*", "*/"]
 
 [cpp]
 auto_pairs = ["()", "[]", "{}", '""', "''"]
+comment = "//"
+block_comment = ["/*", "*/"]
 
 [java]
 auto_pairs = ["()", "[]", "{}", '""', "''"]
+comment = "//"
+block_comment = ["/*", "*/"]
 
 [c-sharp]
 auto_pairs = ["()", "[]", "{}", '""', "''"]
+comment = "//"
+block_comment = ["/*", "*/"]
+
+[rust]
+# Single quotes are lifetimes in Rust, so they do not pair.
+auto_pairs = ["()", "[]", "{}", '""']
+comment = "//"
+block_comment = ["/*", "*/"]
+
+[css]
+block_comment = ["/*", "*/"]
+
+[html]
+block_comment = ["<!--", "-->"]
+
+[markdown]
+block_comment = ["<!--", "-->"]
+
+[sql]
+comment = "--"
+block_comment = ["/*", "*/"]
+
+[php]
+comment = "//"
+block_comment = ["/*", "*/"]
+
+[kotlin]
+comment = "//"
+block_comment = ["/*", "*/"]
+
+[swift]
+comment = "//"
+block_comment = ["/*", "*/"]
+
+[scala]
+comment = "//"
+block_comment = ["/*", "*/"]
+
+[haskell]
+comment = "--"
+block_comment = ["{-", "-}"]
 
 [json]
 auto_pairs = ["[]", "{}", '""']
 
 [yaml]
 auto_pairs = ["[]", "{}", '""', "''"]
+comment = "#"
 
 [toml]
 auto_pairs = ["[]", "{}", '""', "''"]
+comment = "#"

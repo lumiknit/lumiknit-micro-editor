@@ -1,21 +1,36 @@
+# Built-in theme "default". `lu --theme` prints this file.
+#
+# A theme file in the themes directory (~/.lu/themes/*.toml) has the same shape, with its
+# own `name = "..."` at the top. Select it with `theme = "NAME"` in config.toml. Its styles
+# are applied over this theme per scope.
+#
+# fg/bg: black, red, green, yellow, blue, magenta, cyan, white, gray/grey, bright-* ANSI
+# names, 0–255 color indices, or "#RRGGBB". A color array selects the first value the
+# terminal supports. modifiers: bold, dim, italic, underline, reversed, strikethrough.
+#
+# A table with fg, bg or modifiers is a style. Any other table is a group: its keys are
+# prefixed with the group name, so [file_list] directory = {...} sets the scope
+# "file_list.directory". Dotted keys such as "file_list.directory" work too.
+# An override replaces the whole style for that scope. Fields are not merged.
+# A scope without its own style falls back to its parent, so "keyword.control" uses "keyword".
+
+name = "default"
+
+# Syntax highlighting: Tree-sitter capture names. These stay at the top level because
+# the capture name is the scope name.
 "comment" = { fg = "cyan", modifiers = ["italic"] }
 "keyword" = { fg = "red", modifiers = ["bold"] }
-
 "type" = { fg = "blue" }
 "type.builtin" = { fg = "blue", modifiers = ["bold"] }
 "type.parameter" = { fg = "blue", modifiers = ["italic"] }
-
 "function" = { fg = "yellow", modifiers = ["italic"] }
 "variable" = { modifiers = ["italic"] }
 "variable.builtin" = { fg = "red", modifiers = ["italic"] }
 "variable.parameter" = { modifiers = ["italic"] }
-
 "string" = { fg = "green" }
 "string.special" = { fg = "green", modifiers = ["bold"] }
-"constant" = { fg = "yellow" }
 "constant.builtin" = { fg = "green", modifiers = ["bold", "italic"] }
 "constant.numeric" = { fg = "green" }
-
 "namespace" = { fg = "magenta", modifiers = ["bold"] }
 "special" = { fg = "magenta", modifiers = ["bold"] }
 "tag" = { fg = "red", modifiers = ["bold"] }
@@ -23,16 +38,63 @@
 "label" = { fg = "green" }
 "operator" = { fg = "red" }
 
-"markup.heading" = { fg = "magenta", modifiers = ["bold", "underline"] }
-"markup.list" = { fg = "red", modifiers = ["bold"] }
-"markup.bold" = { modifiers = ["bold"] }
-"markup.italic" = { modifiers = ["italic"] }
-"markup.strikethrough" = { modifiers = ["strikethrough"] }
-"markup.link" = { fg = "green", modifiers = ["underline"] }
-"markup.raw.inline" = { fg = "yellow" }
+# Diagnostics: the gutter marker color, and the underline under the text. The names are the
+# severities. underline = { style = "line" | "curl" | "dotted" | "dashed" | "double",
+# color = "..." }. Without an underline entry, the text is not underlined.
+[diagnostic]
+"error" = { fg = "red", underline = { style = "curl", color = "red" } }
+"warning" = { fg = "yellow", underline = { style = "curl", color = "yellow" } }
+"info" = { fg = "blue", underline = { style = "line", color = "blue" } }
+"hint" = { fg = "green", underline = { style = "dotted", color = "gray" } }
 
-"diff.plus" = { fg = "green" }
-"diff.minus" = { fg = "red" }
-"diff.delta" = { fg = "yellow" }
-"diff.delta.moved" = { fg = "cyan" }
-"diff.delta.conflict" = { fg = "magenta" }
+# Markdown and other markup. Capture aliases such as text.title map here.
+[markup]
+"heading" = { fg = "magenta", modifiers = ["bold", "underline"] }
+"list" = { fg = "red", modifiers = ["bold"] }
+"bold" = { modifiers = ["bold"] }
+"italic" = { modifiers = ["italic"] }
+"strikethrough" = { modifiers = ["strikethrough"] }
+"link" = { fg = "green", modifiers = ["underline"] }
+"raw.inline" = { fg = "yellow" }
+
+# Diff: changed-line gutter markers and the diff view.
+[diff]
+"plus" = { fg = "green" }
+"minus" = { fg = "red" }
+"delta" = { fg = "yellow" }
+"delta.moved" = { fg = "cyan" }
+"delta.conflict" = { fg = "magenta" }
+
+# Popups and overlays.
+[ui]
+"completion.selected" = { modifiers = ["reversed"] }
+# The bracket under or before the cursor and its partner. Added on top of the text style.
+"bracket_match" = { modifiers = ["bold", "underline"] }
+# Spaces and tabs inside selections (shown as · and →).
+"whitespace" = { fg = "gray" }
+# The `~` shown on screen rows below the last line of the buffer.
+"gutter.eof" = { fg = "gray" }
+"popup.title" = { modifiers = ["bold"] }
+# Usage and key hints, such as the hidden-files toggle on a finder's bottom border.
+"popup.hint" = { modifiers = ["dim"] }
+"notification" = { fg = "white", bg = "black" }
+# Search matches marked with the mark key (ctrl+d in the search bar).
+"search.marked" = { fg = "black", bg = "magenta" }
+# The buffer state marker before a path: `*` modified, `%` read-only.
+"status.modified" = { fg = "yellow" }
+"status.read_only" = { modifiers = ["dim"] }
+
+[notification]
+"info" = { fg = "green", bg = "black", modifiers = ["bold"] }
+"error" = { fg = "red", bg = "black", modifiers = ["bold"] }
+"warning" = { fg = "yellow", bg = "black", modifiers = ["bold"] }
+"job" = { fg = "cyan", bg = "black", modifiers = ["bold"] }
+
+# File list entries (finder, explorer), colored like `ls --color`.
+[file_list]
+"directory" = { fg = "blue", modifiers = ["bold"] }
+"symlink" = { fg = "cyan" }
+"executable" = { fg = "green", modifiers = ["bold"] }
+"fifo" = { fg = "yellow" }
+"socket" = { fg = "magenta" }
+"device" = { fg = "yellow", modifiers = ["bold"] }

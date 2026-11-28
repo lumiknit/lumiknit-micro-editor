@@ -1,4 +1,7 @@
-use crate::editing::{AutoPairs, EditingOptions, IndentStyle};
+use crate::{
+    config::merge,
+    editing::{AutoPairs, EditingOptions, IndentStyle},
+};
 use globset::{GlobBuilder, GlobMatcher};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -6,6 +9,20 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
 };
+
+/// The `[languages.NAME]` table that applies to every language.
+const DEFAULT_LANGUAGE: &str = "default";
+
+/// Keys that say which files and grammar a language is. They name one language, so they
+/// cannot appear under `[languages.default]`.
+const IDENTITY_KEYS: [&str; 6] = [
+    "grammar",
+    "suffixes",
+    "prefixes",
+    "filenames",
+    "globs",
+    "highlights",
+];
 
 #[derive(Deserialize)]
 struct Catalog {
@@ -79,9 +96,12 @@ pub struct GrammarOverride {
     query: Option<QuerySource>,
 }
 
+/// The settings one layer of `[languages.*]` can set. Every field is optional, so a layer
+/// names only what it changes. The layers merge as tables before this is read, so an
+/// array in a later layer replaces the earlier one.
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct LanguageOverride {
+pub struct LanguageOptions {
     grammar: Option<String>,
     suffixes: Option<Vec<String>>,
     prefixes: Option<Vec<String>>,
@@ -92,7 +112,29 @@ pub struct LanguageOverride {
     tab_size: Option<NonZeroUsize>,
     auto_pairs: Option<AutoPairs>,
     auto_indent: Option<bool>,
+    comment: Option<String>,
+    block_comment: Option<(String, String)>,
+    trim_trailing_whitespace: Option<bool>,
+    ensure_final_newline: Option<bool>,
+    format_on_save: Option<bool>,
     lsp: Option<crate::lsp::ServerOverride>,
+    formatter: Option<crate::app::FormatterConfig>,
+}
+
+impl LanguageOptions {
+    fn editing(&self) -> EditingOptions {
+        EditingOptions {
+            indent_style: self.indent_style,
+            tab_size: self.tab_size,
+            auto_pairs: self.auto_pairs.clone(),
+            auto_indent: self.auto_indent,
+            comment: self.comment.clone(),
+            block_comment: self.block_comment.clone(),
+            trim_trailing_whitespace: self.trim_trailing_whitespace,
+            ensure_final_newline: self.ensure_final_newline,
+            format_on_save: self.format_on_save,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -100,8 +142,9 @@ pub struct LanguageRule {
     pub grammar: Option<String>,
     pub highlights: Option<PathBuf>,
     pub lsp: Option<crate::lsp::ServerConfig>,
-    editing: EditingOptions,
-    defaults: EditingOptions,
+    pub formatter: Option<crate::app::FormatterConfig>,
+    /// The merged editing settings for this language, ready to apply to a buffer.
+    pub editing: EditingOptions,
     configured: bool,
     suffixes: Vec<String>,
     prefixes: Vec<String>,
@@ -114,12 +157,19 @@ pub struct Languages {
     pub grammars: BTreeMap<String, GrammarSource>,
     helix_query_names: BTreeMap<String, Vec<String>>,
     rules: BTreeMap<String, LanguageRule>,
+    /// Editing settings for a buffer with no language: the built-in and user defaults.
+    base_editing: EditingOptions,
 }
 
 impl Languages {
+    /// Compiles the grammar catalog, the built-in language tables and the user tables.
+    ///
+    /// Settings for a language merge in this order, each layer deep-merged over the last:
+    /// the built-in `[default]`, the user `[languages.default]`, the built-in table for the
+    /// language (with its formatter preset), then the user `[languages.NAME]`.
     pub fn compile(
         grammars: BTreeMap<String, GrammarOverride>,
-        languages: impl IntoIterator<Item = (String, LanguageOverride)>,
+        mut user: BTreeMap<String, toml::Table>,
         base: &Path,
     ) -> Result<Self, String> {
         let catalog: Catalog =
@@ -130,6 +180,7 @@ impl Languages {
             grammars: BTreeMap::new(),
             helix_query_names: BTreeMap::new(),
             rules: BTreeMap::new(),
+            base_editing: EditingOptions::default(),
         };
         for grammar in catalog.grammar {
             validate_name(&grammar.name)?;
@@ -188,71 +239,108 @@ impl Languages {
             }
             result.rules.insert(language.name, rule);
         }
-        let defaults: BTreeMap<String, EditingOptions> =
-            toml::from_str(include_str!("../../runtime/language-defaults.toml"))
-                .map_err(|error| format!("Default language settings: {error}"))?;
-        for (name, defaults) in defaults {
-            let rule = result
-                .rules
-                .get_mut(&name)
-                .ok_or_else(|| format!("Default settings for unknown language {name}"))?;
-            rule.defaults = defaults;
-        }
-        for (name, config) in crate::lsp::defaults()? {
-            let rule = result
-                .rules
-                .get_mut(&name)
-                .ok_or_else(|| format!("Default LSP configuration for unknown language {name}"))?;
-            rule.lsp = Some(config);
-        }
-        for (name, overrides) in languages {
-            let rule = result
+        // A language that only the user names gets a rule of its own.
+        let default_user = user.remove(DEFAULT_LANGUAGE);
+        for name in user.keys() {
+            result
                 .rules
                 .entry(name.clone())
                 .or_insert_with(|| LanguageRule {
-                    grammar: result.grammars.contains_key(&name).then(|| name.clone()),
+                    grammar: result.grammars.contains_key(name).then(|| name.clone()),
                     ..LanguageRule::default()
                 });
-            if let Some(grammar) = overrides.grammar {
+        }
+
+        let mut builtin: BTreeMap<String, toml::Table> =
+            toml::from_str(include_str!("../../runtime/language-defaults.toml"))
+                .map_err(|error| format!("Default language settings: {error}"))?;
+        let mut formatters: BTreeMap<String, toml::Table> =
+            toml::from_str(include_str!("../../runtime/formatters.toml"))
+                .map_err(|error| format!("Default formatters: {error}"))?;
+        let mut lsp_catalog = crate::lsp::defaults()?;
+
+        let mut shared = toml::Value::Table(builtin.remove(DEFAULT_LANGUAGE).unwrap_or_default());
+        if let Some(user_default) = default_user {
+            if let Some(key) = IDENTITY_KEYS.iter().find(|key| user_default.contains_key(**key)) {
+                return Err(format!(
+                    "[languages.default] cannot set {key}; set it in [languages.NAME]"
+                ));
+            }
+            merge(&mut shared, toml::Value::Table(user_default));
+        }
+        let shared_options: LanguageOptions = shared
+            .clone()
+            .try_into()
+            .map_err(|error| format!("[languages.default]: {error}"))?;
+        result.base_editing = shared_options.editing();
+
+        let names: Vec<String> = result.rules.keys().cloned().collect();
+        for name in names {
+            let mut layered = shared.clone();
+            let mut layer = builtin.remove(&name).unwrap_or_default();
+            if let Some(formatter) = formatters.remove(&name) {
+                layer.insert("formatter".into(), toml::Value::Table(formatter));
+            }
+            merge(&mut layered, toml::Value::Table(layer));
+            if let Some(table) = user.remove(&name) {
+                merge(&mut layered, toml::Value::Table(table));
+            }
+            let options: LanguageOptions = layered
+                .try_into()
+                .map_err(|error| format!("Language {name}: {error}"))?;
+            let editing = options.editing();
+            let catalog_lsp = lsp_catalog.remove(&name);
+            let rule = result
+                .rules
+                .get_mut(&name)
+                .ok_or_else(|| format!("Language {name}: no rule"))?;
+            if let Some(grammar) = options.grammar {
                 if !result.grammars.contains_key(&grammar) {
                     return Err(format!("Language {name}: unknown grammar {grammar}"));
                 }
                 rule.grammar = Some(grammar);
             }
-            if overrides.prefixes.is_some()
-                || overrides.suffixes.is_some()
-                || overrides.filenames.is_some()
-                || overrides.globs.is_some()
+            if options.prefixes.is_some()
+                || options.suffixes.is_some()
+                || options.filenames.is_some()
+                || options.globs.is_some()
             {
                 rule.configured = true;
-                rule.prefixes = overrides.prefixes.unwrap_or_default();
-                rule.suffixes = overrides.suffixes.unwrap_or_default();
-                rule.filenames = overrides.filenames.unwrap_or_default();
-                rule.globs = overrides
+                rule.prefixes = options.prefixes.unwrap_or_default();
+                rule.suffixes = options.suffixes.unwrap_or_default();
+                rule.filenames = options.filenames.unwrap_or_default();
+                rule.globs = options
                     .globs
                     .unwrap_or_default()
                     .iter()
                     .map(|pattern| compile_glob(pattern))
                     .collect::<Result<_, _>>()?;
             }
-            if let Some(path) = overrides.highlights {
+            if let Some(path) = options.highlights {
                 rule.highlights = Some(base.join(path));
             }
-            if let Some(lsp) = overrides.lsp {
-                rule.lsp = Some(crate::lsp::ServerConfig::with_override(
-                    rule.lsp.take(),
-                    lsp,
-                    &name,
-                    base,
-                )?);
-            }
-            rule.editing = EditingOptions {
-                indent_style: overrides.indent_style,
-                tab_size: overrides.tab_size,
-                auto_pairs: overrides.auto_pairs,
-                auto_indent: overrides.auto_indent,
-            }
-            .overlay(&rule.editing);
+            rule.lsp = match options.lsp {
+                Some(overrides) if catalog_lsp.is_some() || overrides.has_command() => Some(
+                    crate::lsp::ServerConfig::with_override(catalog_lsp, overrides, &name, base)?,
+                ),
+                _ => catalog_lsp,
+            };
+            rule.formatter = match options.formatter {
+                Some(mut formatter) => {
+                    formatter
+                        .set_config_base(base)
+                        .map_err(|error| format!("Language {name}: {error}"))?;
+                    Some(formatter)
+                }
+                None => None,
+            };
+            rule.editing = editing;
+        }
+        if let Some(name) = builtin.keys().next() {
+            return Err(format!("Default settings for unknown language {name}"));
+        }
+        if let Some(name) = formatters.keys().next() {
+            return Err(format!("Default formatter for unknown language {name}"));
         }
         Ok(result)
     }
@@ -261,16 +349,19 @@ impl Languages {
         self.identify(path).map(|(_, rule)| rule)
     }
 
+    /// Editing settings for a buffer whose language is unknown or unset.
+    pub fn base_editing(&self) -> &EditingOptions {
+        &self.base_editing
+    }
+
     pub fn rule(&self, name: &str) -> Option<(&str, &LanguageRule)> {
         self.rules
             .get_key_value(name)
             .map(|(name, rule)| (name.as_str(), rule))
     }
 
-    pub fn lsp_rules(&self) -> impl Iterator<Item = (&str, &crate::lsp::ServerConfig)> {
-        self.rules
-            .iter()
-            .filter_map(|(name, rule)| Some((name.as_str(), rule.lsp.as_ref()?)))
+    pub fn rules(&self) -> impl Iterator<Item = (&str, &LanguageRule)> {
+        self.rules.iter().map(|(name, rule)| (name.as_str(), rule))
     }
 
     pub fn identify(&self, path: &Path) -> Option<(&str, &LanguageRule)> {
@@ -294,10 +385,28 @@ impl Languages {
 }
 
 impl LanguageRule {
-    pub fn editing(&self, editor: EditingOptions) -> EditingOptions {
-        self.editing
-            .clone()
-            .overlay(&editor.overlay(&self.defaults))
+    pub fn file_patterns(&self) -> [(&'static str, Vec<&str>); 4] {
+        [
+            (
+                "suffixes",
+                self.suffixes.iter().map(String::as_str).collect(),
+            ),
+            (
+                "prefixes",
+                self.prefixes.iter().map(String::as_str).collect(),
+            ),
+            (
+                "filenames",
+                self.filenames.iter().map(String::as_str).collect(),
+            ),
+            (
+                "globs",
+                self.globs
+                    .iter()
+                    .map(|matcher| matcher.glob().glob())
+                    .collect(),
+            ),
+        ]
     }
 
     fn score(&self, path: &Path, name: &str) -> Option<(bool, u8, usize)> {
@@ -368,47 +477,78 @@ mod tests {
     use super::*;
     use crate::editing::Indentation;
 
-    #[test]
-    fn language_presets_yield_to_editor_and_language_overrides() {
-        let overrides: BTreeMap<String, LanguageOverride> =
-            toml::from_str("[go]\ntab_size = 8\n").unwrap();
-        let languages = Languages::compile(BTreeMap::new(), overrides, Path::new(".")).unwrap();
-        let detected = Indentation {
-            tabs: true,
+    fn languages(user: &str) -> Result<Languages, String> {
+        let user: BTreeMap<String, toml::Table> = toml::from_str(user).unwrap();
+        Languages::compile(BTreeMap::new(), user, Path::new("."))
+    }
+
+    fn editing_of(languages: &Languages, path: &str) -> crate::editing::Editing {
+        let rule = languages.for_path(Path::new(path)).unwrap();
+        rule.editing.clone().resolve(Indentation {
+            tabs: false,
             width: 2,
-        };
-        let go = languages.for_path(Path::new("main.go")).unwrap();
-        let rust = languages.for_path(Path::new("main.rs")).unwrap();
-        let make = languages.for_path(Path::new("Makefile")).unwrap();
+        })
+    }
 
-        let go_default = go.editing(EditingOptions::default()).resolve(detected);
-        assert!(go_default.indent.tabs);
-        assert_eq!(go_default.indent.width, 8);
-        assert!(go_default.pairs.pairs().contains(&('`', '`')));
+    #[test]
+    fn layers_merge_default_builtin_then_user_language() {
+        let languages = languages(
+            "[default]\ntab_size = 2\nauto_pairs = []\n\n[go]\ntab_size = 8\n\n[python]\nauto_pairs = [\"()\"]\n",
+        )
+        .unwrap();
 
-        let editor =
-            toml::from_str("indent_style = 'spaces'\ntab_size = 2\nauto_pairs = false\n").unwrap();
-        let go_user = go.editing(editor).resolve(detected);
-        assert!(!go_user.indent.tabs);
-        assert_eq!(go_user.indent.width, 8);
-        assert!(go_user.pairs.pairs().is_empty());
+        // The built-in Go table sets tabs and backtick pairs. Both beat the user default,
+        // and the user Go table beats the user default's tab width.
+        let go = editing_of(&languages, "main.go");
+        assert!(go.indent.tabs);
+        assert_eq!(go.indent.width, 8);
+        assert!(go.pairs.pairs().contains(&('`', '`')));
 
-        let rust_default = rust.editing(EditingOptions::default()).resolve(detected);
-        assert!(!rust_default.indent.tabs);
-        assert_eq!(rust_default.indent.width, 4);
-        let automatic = toml::from_str("indent_style = 'auto'\n").unwrap();
-        let rust_auto = rust.editing(automatic).resolve(detected);
-        assert!(rust_auto.indent.tabs);
-        assert_eq!(rust_auto.indent.width, 2);
+        // Python has no built-in pairs, so the user default applies to it only where the
+        // user Python table does not override.
+        let python = editing_of(&languages, "main.py");
+        assert_eq!(python.indent.width, 2);
+        assert_eq!(python.pairs.pairs(), &[('(', ')')]);
 
-        let make_default = make.editing(EditingOptions::default()).resolve(detected);
-        assert!(make_default.indent.tabs);
-        assert_eq!(make_default.indent.width, 4);
+        // Make has no built-in pairs either, so the user default empties them.
+        assert!(editing_of(&languages, "Makefile").pairs.pairs().is_empty());
+
+        // A buffer without a language gets the defaults alone.
+        let base = languages.base_editing().clone().resolve(Indentation {
+            tabs: false,
+            width: 2,
+        });
+        assert_eq!(base.indent.width, 2);
+        assert!(base.pairs.pairs().is_empty());
+    }
+
+    #[test]
+    fn built_in_defaults_apply_without_user_settings() {
+        let languages = languages("").unwrap();
+        let rust = editing_of(&languages, "main.rs");
+        assert!(!rust.indent.tabs);
+        assert_eq!(rust.indent.width, 4);
+        assert_eq!(rust.comment.as_deref(), Some("//"));
+        assert_eq!(rust.pairs.pairs().len(), 4, "Rust keeps lifetimes out of pairs");
+        let base = languages.base_editing();
+        assert!(base.auto_pairs.is_some());
+    }
+
+    #[test]
+    fn default_table_cannot_name_files_or_grammar() {
+        assert!(languages("[default]\nsuffixes = [\".x\"]\n").is_err());
+        assert!(languages("[default]\ngrammar = \"rust\"\n").is_err());
+    }
+
+    #[test]
+    fn retired_per_language_keys_are_errors() {
+        assert!(languages("[language.go]\ntab_size = 8\n").is_err());
+        assert!(languages("[go]\nauto_pairs = true\n").is_err());
     }
 
     #[test]
     fn explicit_file_rules_win_over_default_suffixes() {
-        let overrides: BTreeMap<String, LanguageOverride> = toml::from_str(
+        let config = languages(
             r#"
             [rust]
             suffixes = [".rscript"]
@@ -418,13 +558,12 @@ mod tests {
         "#,
         )
         .unwrap();
-        let config = Languages::compile(BTreeMap::new(), overrides, Path::new("config")).unwrap();
         for path in ["file.rscript", "rust-file.c", "Rustfile"] {
             let rule = config.for_path(Path::new(path)).unwrap();
             assert_eq!(rule.grammar.as_deref(), Some("rust"));
             assert_eq!(
                 rule.highlights.as_deref(),
-                Some(Path::new("config/rust.scm"))
+                Some(Path::new("./rust.scm"))
             );
         }
         assert!(config.for_path(Path::new("file.rs")).is_none());

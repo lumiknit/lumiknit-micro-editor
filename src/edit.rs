@@ -5,6 +5,26 @@ use std::{ops::Range, sync::Arc};
 pub struct TextEdit {
     pub range: Range<usize>,
     pub replacement: Replacement,
+    inserted: usize,
+}
+
+impl TextEdit {
+    /// Production code uses `with_len`; this is only for tests that do not know the length.
+    #[cfg(test)]
+    pub fn new(range: Range<usize>, replacement: Replacement) -> Self {
+        let inserted = replacement.len_chars();
+        Self::with_len(range, replacement, inserted)
+    }
+
+    /// Like `new`, for callers that already know the replacement's char length.
+    pub fn with_len(range: Range<usize>, replacement: Replacement, inserted: usize) -> Self {
+        debug_assert_eq!(inserted, replacement.len_chars());
+        Self {
+            range,
+            replacement,
+            inserted,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -15,6 +35,16 @@ pub enum Replacement {
 }
 
 impl Replacement {
+    /// Like `Replacement::from(text)`, for callers that already know `text`'s char count.
+    pub fn with_len(text: &str, chars: usize) -> Self {
+        debug_assert_eq!(text.chars().count(), chars);
+        if chars == 0 {
+            Self::Empty
+        } else {
+            Self::Text(Arc::from(text))
+        }
+    }
+
     pub fn len_chars(&self) -> usize {
         match self {
             Self::Empty => 0,
@@ -46,6 +76,7 @@ impl From<RopeSlice<'_>> for Replacement {
 /// Edits are in ascending order and applied from right to left.
 pub type EditBatch = Arc<[TextEdit]>;
 
+#[derive(Clone)]
 pub struct ChangeSet {
     pub before_version: usize,
     pub after_version: usize,
@@ -55,16 +86,54 @@ pub struct ChangeSet {
 }
 
 impl ChangeSet {
-    pub fn unchanged_prefix_lines(&self) -> usize {
-        // The prefix before every batch's first edit is unchanged across all batches.
-        let first = self
-            .batches
-            .iter()
-            .map(|batch| batch[0].range.start)
-            .min()
-            .unwrap_or(0);
-        self.before.char_to_line(first)
+    pub fn map_offset(&self, mut offset: usize) -> usize {
+        for batch in &self.batches {
+            for edit in batch.iter().rev() {
+                let inserted = edit.inserted;
+                if offset >= edit.range.end {
+                    offset = offset - edit.range.len() + inserted;
+                } else if offset >= edit.range.start {
+                    offset = edit.range.start + (offset - edit.range.start).min(inserted);
+                }
+            }
+        }
+        offset
     }
+
+    pub fn map_unchanged_range(&self, mut range: Range<usize>) -> Option<Range<usize>> {
+        for batch in &self.batches {
+            let preceding = batch.partition_point(|edit| edit.range.start < range.start);
+            if preceding > 0 && batch[preceding - 1].range.end > range.start
+                || batch.get(preceding).is_some_and(|edit| {
+                    edit.range.start < range.end || edit.range.start == range.start
+                })
+            {
+                return None;
+            }
+            for edit in &batch[..preceding] {
+                let removed = edit.range.len();
+                let inserted = edit.inserted;
+                range.start = range.start - removed + inserted;
+                range.end = range.end - removed + inserted;
+            }
+        }
+        Some(range)
+    }
+}
+
+/// Sorts `(range, replacement)` pairs by position and checks that none is reversed or
+/// overlaps the next one. Empty ranges at the same offset are allowed. Callers that apply
+/// the edits as one batch need this check before `apply_format_edits`.
+pub fn validate_sorted(edits: &mut [(Range<usize>, String)]) -> Result<(), &'static str> {
+    edits.sort_by_key(|(range, _)| (range.start, range.end));
+    if edits.iter().any(|(range, _)| range.start > range.end)
+        || edits
+            .windows(2)
+            .any(|pair| pair[0].0.end > pair[1].0.start)
+    {
+        return Err("edits overlap or are reversed");
+    }
+    Ok(())
 }
 
 pub fn apply_batch(text: &mut Rope, batch: &[TextEdit]) {

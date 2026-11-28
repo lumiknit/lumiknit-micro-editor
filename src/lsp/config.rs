@@ -27,6 +27,13 @@ pub struct ServerOverride {
     root_markers: Option<Vec<String>>,
 }
 
+impl ServerOverride {
+    /// Whether the override names a server command, so it can start a server of its own.
+    pub fn has_command(&self) -> bool {
+        self.command.is_some()
+    }
+}
+
 pub struct ServerConfig {
     pub enabled: bool,
     pub configured: bool,
@@ -99,6 +106,9 @@ pub fn defaults() -> Result<BTreeMap<String, ServerConfig>, String> {
 }
 
 impl ServerConfig {
+    pub fn root_markers(&self) -> &[String] {
+        &self.root_markers
+    }
     pub fn with_override(
         previous: Option<Self>,
         overrides: ServerOverride,

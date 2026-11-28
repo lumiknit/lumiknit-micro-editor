@@ -1,35 +1,40 @@
 use crate::buffer::{Buffer, Selection};
+use crate::popup::LineInput;
+use crate::textutil::line_content_end;
 use regex::{Regex, RegexBuilder};
-use std::ops::Range;
+use std::{ops::Range, str::Chars};
 
-struct Scope {
-    offset: usize,
-    text: String,
+/// Converts byte offsets inside `text` (a copy of the chars starting at `start`) into
+/// absolute char offsets. Offsets must be requested in ascending order.
+struct CharMap<'a> {
+    text: &'a str,
+    start: usize,
+    byte: usize,
+    chars: usize,
 }
 
-impl Scope {
-    fn new(buffer: &Buffer, range: Range<usize>) -> Self {
+impl<'a> CharMap<'a> {
+    fn new(text: &'a str, start: usize) -> Self {
         Self {
-            offset: buffer.text().char_to_byte(range.start),
-            text: buffer.text().slice(range).to_string(),
+            text,
+            start,
+            byte: 0,
+            chars: 0,
         }
     }
 
-    fn range(&self, buffer: &Buffer, start: usize, end: usize) -> Range<usize> {
-        buffer.text().byte_to_char(self.offset + start)
-            ..buffer.text().byte_to_char(self.offset + end)
+    fn index(&mut self, byte: usize) -> usize {
+        if byte > self.byte {
+            self.chars += self.text[self.byte..byte].chars().count();
+            self.byte = byte;
+        }
+        self.start + self.chars
     }
-}
 
-fn selection_ranges(buffer: &Buffer) -> Vec<Range<usize>> {
-    let mut ranges: Vec<_> = buffer
-        .selections()
-        .iter()
-        .map(|selection| selection.range())
-        .filter(|range| !range.is_empty())
-        .collect();
-    ranges.sort_unstable_by_key(|range| range.start);
-    ranges
+    fn range(&mut self, found: Range<usize>) -> Range<usize> {
+        let start = self.index(found.start);
+        start..self.index(found.end)
+    }
 }
 
 fn regex(pattern: &str) -> Result<Regex, String> {
@@ -47,147 +52,219 @@ fn regex(pattern: &str) -> Result<Regex, String> {
 }
 
 pub struct Search {
-    pub input: String,
+    pub input: LineInput,
     pub error: Option<String>,
-    scopes: Vec<Scope>,
-    matches: Vec<SearchMatch>,
+    /// The key that marks the current match, for the hint. Set by the app from the keymap.
+    pub mark_key: String,
+    /// Scopes as absolute char ranges. Edits are not mapped, so these are clamped on change.
+    scopes: Vec<Range<usize>>,
+    /// Text of each scope, copied when the buffer version last changed.
+    snapshot: Vec<String>,
+    /// Buffer version that `scopes` and `snapshot` were taken at.
+    version: Option<usize>,
+    matches: Vec<Range<usize>>,
+    /// Whether `matches` stops at [`MAX_MATCHES`] and more exist.
+    truncated: bool,
     current: Option<usize>,
-    picked: usize,
-    last_picked: Option<usize>,
+    /// Matches the user marked with the mark key, in the order they were marked. A mark
+    /// survives a refresh only while its text still matches.
+    marked: Vec<Range<usize>>,
 }
 
-struct SearchMatch {
-    range: Range<usize>,
-    picked: bool,
-}
+/// Most matches kept. Searches with more show their count with a `+`.
+pub const MAX_MATCHES: usize = 10_000;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MatchStyle {
     Preview,
-    Picked,
+    Marked,
     Current,
 }
 
 impl Search {
     pub fn new(buffer: &Buffer) -> Self {
-        let mut ranges = selection_ranges(buffer);
+        let mut ranges = Selection::ranges(buffer.selections());
         if ranges.is_empty() {
             ranges.push(0..buffer.text().len_chars());
         }
         Self {
-            input: String::new(),
+            input: LineInput::default(),
             error: None,
-            scopes: ranges
-                .into_iter()
-                .map(|range| Scope::new(buffer, range))
-                .collect(),
+            mark_key: "ctrl+d".into(),
+            scopes: ranges,
+            snapshot: Vec::new(),
+            version: None,
             matches: Vec::new(),
+            truncated: false,
             current: None,
-            picked: 0,
-            last_picked: None,
+            marked: Vec::new(),
         }
+    }
+
+    /// Clamps the scopes to the buffer and re-copies their text when the buffer changed.
+    fn sync(&mut self, buffer: &Buffer) {
+        let version = buffer.version();
+        if self.version == Some(version) {
+            return;
+        }
+        let text = buffer.text();
+        let len = text.len_chars();
+        for scope in &mut self.scopes {
+            scope.start = scope.start.min(len);
+            scope.end = scope.end.min(len).max(scope.start);
+        }
+        self.snapshot = self
+            .scopes
+            .iter()
+            .map(|scope| text.slice(scope.clone()).to_string())
+            .collect();
+        self.version = Some(version);
     }
 
     pub fn refresh(&mut self, buffer: &Buffer) {
         self.matches.clear();
+        self.truncated = false;
         self.current = None;
-        self.picked = 0;
-        self.last_picked = None;
         self.error = None;
         if self.input.is_empty() {
+            self.marked.clear();
             return;
         }
-        let regex = match regex(&self.input) {
+        let regex = match regex(self.input.text()) {
             Ok(regex) => regex,
             Err(error) => {
                 self.error = Some(error);
                 return;
             }
         };
-        for scope in &self.scopes {
-            for found in regex.find_iter(&scope.text) {
-                let range = scope.range(buffer, found.start(), found.end());
-                if self.matches.last().is_none_or(|last| last.range != range) {
-                    self.matches.push(SearchMatch {
-                        range,
-                        picked: false,
-                    });
+        self.sync(buffer);
+        'scopes: for (scope, text) in self.scopes.iter().zip(&self.snapshot) {
+            let mut map = CharMap::new(text, scope.start);
+            for found in regex.find_iter(text) {
+                let range = map.range(found.range());
+                if self.matches.last() == Some(&range) {
+                    continue;
                 }
+                if self.matches.len() == MAX_MATCHES {
+                    self.truncated = true;
+                    break 'scopes;
+                }
+                self.matches.push(range);
             }
         }
+        let matches = &self.matches;
+        self.marked.retain(|range| matches.contains(range));
         if !self.matches.is_empty() {
-            let head = buffer.selections()[0].head;
+            let head = buffer.selections().first().map_or(0, |selection| selection.head);
             let next = self
                 .matches
-                .partition_point(|found| found.range.start < head && !found.range.contains(&head));
+                .partition_point(|found| found.start < head && !found.contains(&head));
             self.current = Some(next % self.matches.len());
         }
     }
 
-    pub fn advance(&mut self, pick: bool) {
+    pub fn advance(&mut self, backward: bool) {
         if let Some(index) = self.current {
-            if pick {
-                self.matches[index].picked = true;
-                self.picked += 1;
-                self.last_picked = Some(index);
-            }
-            self.current = (index + 1..self.matches.len())
-                .chain(0..=index)
-                .find(|&index| !self.matches[index].picked);
-        }
-    }
-
-    pub fn pick_all(&mut self) {
-        self.last_picked = self.current.or(self.last_picked);
-        self.current = None;
-        self.picked = self.matches.len();
-        for found in &mut self.matches {
-            found.picked = true;
+            let length = self.matches.len();
+            self.current = Some(if backward {
+                index.checked_sub(1).unwrap_or(length - 1)
+            } else {
+                (index + 1) % length
+            });
         }
     }
 
     pub fn focus(&self) -> Option<usize> {
-        self.current
-            .or(self.last_picked)
-            .map(|index| self.matches[index].range.start)
+        self.current.map(|index| self.matches[index].start)
     }
 
     pub fn counts(&self) -> (usize, usize) {
-        (self.picked, self.matches.len())
+        (
+            self.current.map_or(0, |index| index + 1),
+            self.matches.len(),
+        )
     }
 
-    pub fn style_at(&self, start: usize, end: usize) -> Option<MatchStyle> {
-        let first = self.matches.partition_point(|found| {
-            found.range.end < start || (found.range.end == start && !found.range.is_empty())
-        });
-        let mut style = None;
-        for (index, found) in self.matches.iter().enumerate().skip(first) {
-            if found.range.start >= end {
-                break;
-            }
-            if self.current == Some(index) {
-                return Some(MatchStyle::Current);
-            }
-            if found.picked {
-                style = Some(MatchStyle::Picked);
-            } else if style.is_none() {
-                style = Some(MatchStyle::Preview);
-            }
+    /// The match total as shown: the count, with a `+` when it stops at [`MAX_MATCHES`].
+    pub fn total_label(&self) -> String {
+        if self.truncated {
+            format!("{}+", self.matches.len())
+        } else {
+            self.matches.len().to_string()
         }
-        style
+    }
+
+    /// How many matches are marked.
+    pub fn marked_count(&self) -> usize {
+        self.marked.len()
+    }
+
+    /// Marks the current match and moves on to the next one. Marking a match twice keeps one.
+    pub fn mark_current(&mut self) {
+        if let Some(index) = self.current {
+            let found = self.matches[index].clone();
+            if !self.marked.contains(&found) {
+                self.marked.push(found);
+            }
+            self.advance(false);
+        }
+    }
+
+    /// The selections that Esc leaves: the marked matches when there are any, else the
+    /// current match. Empty when there is neither.
+    pub fn escape_selections(&self) -> Vec<Selection> {
+        let to_selection = |found: &Range<usize>| Selection {
+            anchor: found.start,
+            head: found.end,
+        };
+        if self.marked.is_empty() {
+            self.current
+                .map(|index| to_selection(&self.matches[index]))
+                .into_iter()
+                .collect()
+        } else {
+            let mut marked = self.marked.clone();
+            marked.sort_by_key(|found| found.start);
+            marked.iter().map(to_selection).collect()
+        }
+    }
+
+    pub fn matches_in(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> impl Iterator<Item = (Range<usize>, MatchStyle)> {
+        let first = self.matches.partition_point(|found| {
+            found.end < start || (found.end == start && !found.is_empty())
+        });
+        self.matches[first..]
+            .iter()
+            .enumerate()
+            .take_while(move |(_, found)| found.start < end)
+            .map(move |(index, found)| {
+                let style = if self.current == Some(first + index) {
+                    MatchStyle::Current
+                } else if self.marked.contains(found) {
+                    MatchStyle::Marked
+                } else {
+                    MatchStyle::Preview
+                };
+                // A zero-width match highlights the cell at its position.
+                (found.start..found.end.max(found.start + 1), style)
+            })
     }
 
     pub fn into_selections(self) -> Vec<Selection> {
-        let first = self.last_picked;
+        let first = self.current;
         first
             .into_iter()
             .chain((0..self.matches.len()).filter(|&index| Some(index) != first))
-            .filter_map(|index| {
+            .map(|index| {
                 let found = &self.matches[index];
-                found.picked.then_some(Selection {
-                    anchor: found.range.start,
-                    head: found.range.end,
-                })
+                Selection {
+                    anchor: found.start,
+                    head: found.end,
+                }
             })
             .collect()
     }
@@ -208,8 +285,8 @@ pub fn replacements(buffer: &Buffer, input: &str) -> Result<Vec<(Range<usize>, S
         .filter(|ch| ch.is_ascii_punctuation() && *ch != '\\')
         .ok_or(usage)?;
     let mut chars = body[delimiter.len_utf8()..].chars();
-    let pattern = field(&mut chars, delimiter, true).ok_or(usage)?;
-    let replacement = field(&mut chars, delimiter, false).ok_or(usage)?;
+    let pattern = field(&mut chars, delimiter, true)?.ok_or(usage)?;
+    let replacement = field(&mut chars, delimiter, false)?.ok_or(usage)?;
     let global = match chars.as_str().trim() {
         "" => false,
         "g" => true,
@@ -220,20 +297,14 @@ pub fn replacements(buffer: &Buffer, input: &str) -> Result<Vec<(Range<usize>, S
     let mut ranges = if whole {
         Vec::new()
     } else {
-        selection_ranges(buffer)
+        Selection::ranges(buffer.selections())
     };
     if ranges.is_empty() {
         let range = if whole {
             0..text.len_chars()
         } else {
             let line = text.char_to_line(buffer.selections()[0].head);
-            let start = text.line_to_char(line);
-            let slice = text.line(line);
-            let mut end = start + slice.len_chars();
-            while end > start && matches!(text.char(end - 1), '\r' | '\n') {
-                end -= 1;
-            }
-            start..end
+            text.line_to_char(line)..line_content_end(text, line)
         };
         ranges.push(range);
     }
@@ -241,10 +312,11 @@ pub fn replacements(buffer: &Buffer, input: &str) -> Result<Vec<(Range<usize>, S
     let mut previous_range = None;
     let mut previous_line = None;
     for range in ranges {
-        let scope = Scope::new(buffer, range);
-        for captures in regex.captures_iter(&scope.text) {
+        let scope = text.slice(range.clone()).to_string();
+        let mut map = CharMap::new(&scope, range.start);
+        for captures in regex.captures_iter(&scope) {
             let found = captures.get(0).expect("the regex matched");
-            let range = scope.range(buffer, found.start(), found.end());
+            let range = map.range(found.range());
             if previous_range.as_ref() == Some(&range) {
                 continue;
             }
@@ -264,29 +336,99 @@ pub fn replacements(buffer: &Buffer, input: &str) -> Result<Vec<(Range<usize>, S
     Ok(edits)
 }
 
-fn field(chars: &mut std::str::Chars<'_>, delimiter: char, pattern: bool) -> Option<String> {
+/// Reads one `s/pattern/replacement/` field.
+///
+/// Returns `Ok(None)` when the input ends before the closing delimiter, which is only
+/// allowed for the replacement. For the replacement, escapes are decoded into a template
+/// for `Captures::expand`: literal `$` becomes `$$`, while raw `$1` / `${name}` stay captures.
+fn field(chars: &mut Chars<'_>, delimiter: char, pattern: bool) -> Result<Option<String>, String> {
     let mut value = String::new();
     while let Some(ch) = chars.next() {
         if ch == delimiter {
-            return Some(value);
+            return Ok(Some(value));
         }
         if ch != '\\' {
             value.push(ch);
             continue;
         }
-        let escaped = chars.next()?;
+        let escaped = chars.next().ok_or("Trailing backslash")?;
         if escaped == delimiter {
             if pattern {
                 value.push_str(&regex::escape(&delimiter.to_string()));
             } else {
-                value.push(escaped);
+                push_literal(&mut value, escaped);
             }
-        } else {
+        } else if pattern {
+            // The regex crate interprets pattern escapes itself.
             value.push(ch);
             value.push(escaped);
+        } else {
+            decode_escape(chars, escaped, &mut value)?;
         }
     }
-    (!pattern).then_some(value)
+    Ok((!pattern).then_some(value))
+}
+
+/// Decodes a replacement escape whose backslash and `escaped` character were consumed.
+fn decode_escape(chars: &mut Chars<'_>, escaped: char, value: &mut String) -> Result<(), String> {
+    let decoded = match escaped {
+        'n' => '\n',
+        't' => '\t',
+        'r' => '\r',
+        '0' => '\0',
+        '\\' => '\\',
+        // A literal dollar sign, so `\$1` is the text "$1" rather than capture group 1.
+        '$' => '$',
+        'a' => '\x07',
+        'e' => '\x1b',
+        'f' => '\x0c',
+        'v' => '\x0b',
+        'x' => {
+            let digits: String = chars.clone().take(2).collect();
+            if digits.len() != 2 || !digits.chars().all(|ch| ch.is_ascii_hexdigit()) {
+                return Err(format!("Invalid escape \\x{digits}"));
+            }
+            chars.next();
+            chars.next();
+            code_point(&digits)?
+        }
+        'u' => {
+            if chars.next() != Some('{') {
+                return Err("Invalid escape \\u, expected \\u{HHHH}".into());
+            }
+            let mut digits = String::new();
+            loop {
+                match chars.next() {
+                    Some('}') => break,
+                    Some(ch) if ch.is_ascii_hexdigit() && digits.len() < 6 => digits.push(ch),
+                    _ => return Err(format!("Invalid escape \\u{{{digits}}}")),
+                }
+            }
+            if digits.is_empty() {
+                return Err("Invalid escape \\u{}".into());
+            }
+            code_point(&digits)?
+        }
+        _ => return Err(format!("Unknown escape \\{escaped}")),
+    };
+    push_literal(value, decoded);
+    Ok(())
+}
+
+fn code_point(hex: &str) -> Result<char, String> {
+    u32::from_str_radix(hex, 16)
+        .ok()
+        .and_then(char::from_u32)
+        .ok_or_else(|| format!("Invalid code point {hex}"))
+}
+
+/// Appends `ch` so that `Captures::expand` reads it back literally.
+fn push_literal(value: &mut String, ch: char) {
+    if ch == '$' {
+        value.push_str("$$");
+    } else {
+        value.push(ch);
+    }
 }
 
 #[cfg(test)]
@@ -295,7 +437,7 @@ mod tests {
     use crate::buffer::Edit;
 
     #[test]
-    fn search_picks_inside_fixed_unicode_ranges_and_clears_on_invalid_input() {
+    fn search_cycles_inside_fixed_unicode_ranges_and_clears_on_invalid_input() {
         let mut buffer = Buffer::new(None).unwrap();
         buffer.type_text("가a 나b 다c", Edit::Command, 10);
         buffer.set_selections(vec![
@@ -305,18 +447,18 @@ mod tests {
         let mut search = Search::new(&buffer);
         search.input = "(?m)^.".into();
         search.refresh(&buffer);
-        assert_eq!(search.counts(), (0, 2));
+        assert_eq!(search.counts(), (2, 2));
         assert_eq!(search.focus(), Some(6));
         search.advance(false);
+        assert_eq!(search.focus(), Some(0));
         search.advance(true);
-        assert_eq!(search.counts(), (1, 2));
-        search.input.push('[');
+        assert_eq!(search.focus(), Some(6));
+        search.input.insert("[");
         search.refresh(&buffer);
         assert!(search.error.is_some());
         assert_eq!(search.counts(), (0, 0));
         search.input = "$".into();
         search.refresh(&buffer);
-        search.pick_all();
         let mut positions: Vec<_> = search
             .into_selections()
             .into_iter()
@@ -348,5 +490,82 @@ mod tests {
         buffer.history(false).unwrap();
         assert_eq!(buffer.text().to_string(), original);
         assert_eq!(buffer.selections()[0].range(), 8..15);
+    }
+
+    #[test]
+    fn search_survives_buffer_changes_after_creation() {
+        let mut buffer = Buffer::new(None).unwrap();
+        buffer.type_text("a a a", Edit::Command, 10);
+        buffer.set_selections(vec![Selection::cursor(0)]);
+        let mut search = Search::new(&buffer);
+        search.input = "a".into();
+        search.refresh(&buffer);
+        assert_eq!(search.counts(), (1, 3));
+        buffer.set_selections(vec![Selection { anchor: 0, head: 5 }]);
+        buffer.type_text("", Edit::Command, 10);
+        assert_eq!(buffer.text().to_string(), "");
+        search.refresh(&buffer);
+        assert_eq!(search.counts(), (0, 0));
+    }
+
+    #[test]
+    fn replacement_escapes_are_decoded_and_literal_dollar_is_kept() {
+        let mut buffer = Buffer::new(None).unwrap();
+        buffer.type_text("a", Edit::Command, 10);
+        let edits = replacements(&buffer, r"s/a/\t\x41\u{1F600}\x241\\/").unwrap();
+        assert_eq!(edits, vec![(0..1, "\tA\u{1F600}$1\\".into())]);
+        let escaped_delimiter = replacements(&buffer, r"s/a/x\/y/").unwrap();
+        assert_eq!(escaped_delimiter, vec![(0..1, "x/y".into())]);
+        let dollar = replacements(&buffer, r"s/a/\x24{1}/").unwrap();
+        assert_eq!(dollar, vec![(0..1, "${1}".into())]);
+        let escaped_dollar = replacements(&buffer, r"s/a/\$1\$\$/").unwrap();
+        assert_eq!(escaped_dollar, vec![(0..1, "$1$$".into())]);
+    }
+
+    #[test]
+    fn unknown_or_invalid_replacement_escapes_are_errors() {
+        let mut buffer = Buffer::new(None).unwrap();
+        buffer.type_text("a", Edit::Command, 10);
+        let error = replacements(&buffer, r"s/a/\q/").unwrap_err();
+        assert_eq!(error, "Unknown escape \\q");
+        assert!(replacements(&buffer, r"s/a/\x4/").is_err());
+        assert!(replacements(&buffer, r"s/a/\u{D800}/").is_err());
+        assert!(replacements(&buffer, r"s/a/b\").is_err());
+    }
+
+    #[test]
+    fn marks_survive_moves_and_escape_selects_them() {
+        let mut buffer = Buffer::new(None).unwrap();
+        buffer.type_text("a b a c a", Edit::Command, 10);
+        let mut search = Search::new(&buffer);
+        search.input = "a".into();
+        search.refresh(&buffer);
+        assert_eq!(search.counts(), (1, 3));
+        // With no marks, Esc selects the current match.
+        assert_eq!(search.escape_selections(), [Selection { anchor: 0, head: 1 }]);
+        search.mark_current();
+        search.mark_current();
+        assert_eq!(search.marked_count(), 2);
+        assert_eq!(search.counts(), (3, 3));
+        // Marked matches are selected in text order.
+        assert_eq!(
+            search.escape_selections(),
+            [Selection { anchor: 0, head: 1 }, Selection { anchor: 4, head: 5 }]
+        );
+        // A marked match stays marked while the query still finds it.
+        search.input.insert("c");
+        search.refresh(&buffer);
+        assert_eq!(search.marked_count(), 0);
+    }
+
+    #[test]
+    fn matches_are_capped_and_the_total_says_so() {
+        let mut buffer = Buffer::new(None).unwrap();
+        buffer.type_text(&"x".repeat(MAX_MATCHES + 5), Edit::Command, 10);
+        let mut search = Search::new(&buffer);
+        search.input = "x".into();
+        search.refresh(&buffer);
+        assert_eq!(search.counts().1, MAX_MATCHES);
+        assert_eq!(search.total_label(), format!("{MAX_MATCHES}+"));
     }
 }

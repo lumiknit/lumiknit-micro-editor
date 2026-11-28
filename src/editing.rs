@@ -1,3 +1,4 @@
+use crate::textobject::BRACKET_PAIRS;
 use serde::{Deserialize, Deserializer};
 use std::{num::NonZeroUsize, rc::Rc};
 
@@ -9,7 +10,7 @@ pub enum IndentStyle {
     Spaces,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Indentation {
     pub tabs: bool,
     pub width: usize,
@@ -30,9 +31,18 @@ impl Indentation {
     }
 }
 
+/// The standard auto pairs: the three bracket pairs of `textobject`, and the double quote.
+/// Rust lifetimes and other apostrophe syntax can use a single quote, so it is left out.
+const STANDARD_PAIRS: [(char, char); 4] = [
+    BRACKET_PAIRS[0],
+    BRACKET_PAIRS[1],
+    BRACKET_PAIRS[2],
+    ('"', '"'),
+];
+
 #[derive(Clone, Default)]
 pub enum AutoPairs {
-    Disabled,
+    /// The fallback when no layer sets `auto_pairs`.
     #[default]
     Standard,
     Custom(Rc<[(char, char)]>),
@@ -41,77 +51,65 @@ pub enum AutoPairs {
 impl AutoPairs {
     pub fn pairs(&self) -> &[(char, char)] {
         match self {
-            Self::Disabled => &[],
-            // Rust lifetimes and other apostrophe syntax can use a single quote.
-            Self::Standard => &[('(', ')'), ('[', ']'), ('{', '}'), ('"', '"')],
+            Self::Standard => &STANDARD_PAIRS,
             Self::Custom(pairs) => pairs,
         }
     }
 }
 
 impl<'de> Deserialize<'de> for AutoPairs {
+    /// An array of two-character strings such as `"()"`. An empty array disables pairing.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Value {
-            Enabled(bool),
-            Pairs(Vec<String>),
-        }
-
-        match Value::deserialize(deserializer)? {
-            Value::Enabled(false) => Ok(Self::Disabled),
-            Value::Enabled(true) => Ok(Self::Standard),
-            Value::Pairs(entries) => {
-                let mut pairs = Vec::new();
-                for entry in entries {
-                    let mut chars = entry.chars();
-                    let (Some(open), Some(close), None) =
-                        (chars.next(), chars.next(), chars.next())
-                    else {
-                        return Err(serde::de::Error::custom(
-                            "auto_pairs entries must contain exactly two characters",
-                        ));
-                    };
-                    if [open, close]
-                        .iter()
-                        .any(|ch| ch.is_control() || ch.is_whitespace())
-                    {
-                        return Err(serde::de::Error::custom(
-                            "auto_pairs entries must be printable and non-whitespace",
-                        ));
-                    }
-                    if pairs.iter().any(|&(existing, _)| existing == open) {
-                        return Err(serde::de::Error::custom(format!(
-                            "Duplicate auto_pairs opener: {open}"
-                        )));
-                    }
-                    pairs.push((open, close));
-                }
-                Ok(Self::Custom(Rc::from(pairs)))
+        let entries = Vec::<String>::deserialize(deserializer)?;
+        let mut pairs = Vec::new();
+        for entry in entries {
+            let mut chars = entry.chars();
+            let (Some(open), Some(close), None) = (chars.next(), chars.next(), chars.next())
+            else {
+                return Err(serde::de::Error::custom(
+                    "auto_pairs entries must contain exactly two characters",
+                ));
+            };
+            if [open, close]
+                .iter()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+            {
+                return Err(serde::de::Error::custom(
+                    "auto_pairs entries must be printable and non-whitespace",
+                ));
             }
+            if pairs.iter().any(|&(existing, _)| existing == open) {
+                return Err(serde::de::Error::custom(format!(
+                    "Duplicate auto_pairs opener: {open}"
+                )));
+            }
+            pairs.push((open, close));
         }
+        Ok(Self::Custom(Rc::from(pairs)))
     }
 }
 
-#[derive(Clone, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+/// Editing settings of one buffer. `None` means the layer did not set it, and
+/// [`EditingOptions::resolve`] fills in the fallback.
+#[derive(Clone, Default)]
 pub struct EditingOptions {
     pub indent_style: Option<IndentStyle>,
     pub tab_size: Option<NonZeroUsize>,
     pub auto_pairs: Option<AutoPairs>,
     pub auto_indent: Option<bool>,
+    /// Line comment token, such as `//`. Used by `edit:toggle_comment` first.
+    pub comment: Option<String>,
+    /// Block comment delimiters, such as `["/*", "*/"]`. Used when there is no `comment`.
+    pub block_comment: Option<(String, String)>,
+    /// Remove trailing spaces and tabs on every line when saving.
+    pub trim_trailing_whitespace: Option<bool>,
+    /// End the file with a line break when saving.
+    pub ensure_final_newline: Option<bool>,
+    /// Run the formatter before saving. The save waits for it to finish.
+    pub format_on_save: Option<bool>,
 }
 
 impl EditingOptions {
-    pub fn overlay(self, base: &Self) -> Self {
-        Self {
-            indent_style: self.indent_style.or(base.indent_style),
-            tab_size: self.tab_size.or(base.tab_size),
-            auto_pairs: self.auto_pairs.or_else(|| base.auto_pairs.clone()),
-            auto_indent: self.auto_indent.or(base.auto_indent),
-        }
-    }
-
     pub fn resolve(self, detected: Indentation) -> Editing {
         let (tabs, width) = match self.indent_style.unwrap_or(IndentStyle::Spaces) {
             IndentStyle::Auto => (detected.tabs, detected.width),
@@ -125,12 +123,23 @@ impl EditingOptions {
             },
             pairs: self.auto_pairs.unwrap_or_default(),
             auto_indent: self.auto_indent.unwrap_or(true),
+            comment: self.comment.filter(|token| !token.trim().is_empty()),
+            block_comment: self.block_comment,
+            trim_trailing_whitespace: self.trim_trailing_whitespace.unwrap_or(false),
+            ensure_final_newline: self.ensure_final_newline.unwrap_or(false),
+            format_on_save: self.format_on_save.unwrap_or(false),
         }
     }
 }
 
+#[derive(Clone)]
 pub struct Editing {
     pub indent: Indentation,
     pub pairs: AutoPairs,
     pub auto_indent: bool,
+    pub comment: Option<String>,
+    pub block_comment: Option<(String, String)>,
+    pub trim_trailing_whitespace: bool,
+    pub ensure_final_newline: bool,
+    pub format_on_save: bool,
 }

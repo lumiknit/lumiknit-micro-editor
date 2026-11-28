@@ -52,27 +52,13 @@ impl History {
     }
 
     pub fn apply_change(&mut self, document: usize, change: &ChangeSet) {
-        let mut locations: Vec<_> = self
+        for location in self
             .back
             .iter_mut()
             .chain(&mut self.forward)
             .filter(|location| location.document == document)
-            .collect();
-        if locations.is_empty() {
-            return;
-        }
-        for batch in &change.batches {
-            for edit in batch.iter().rev() {
-                let inserted = edit.replacement.len_chars();
-                for location in &mut locations {
-                    if location.offset >= edit.range.end {
-                        location.offset = location.offset - edit.range.len() + inserted;
-                    } else if location.offset >= edit.range.start {
-                        location.offset =
-                            edit.range.start + (location.offset - edit.range.start).min(inserted);
-                    }
-                }
-            }
+        {
+            location.offset = change.map_offset(location.offset);
         }
     }
 }

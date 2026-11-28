@@ -1,32 +1,58 @@
 use super::{
     config::Languages,
-    install::{InstalledQuery, PreparedQuery, checked},
+    query::{InstalledQuery, PreparedQuery, QUERY},
+    source::checked,
 };
+use crate::app::files::git_at;
 use std::{
-    cell::OnceCell,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
-    process::Command,
+    sync::OnceLock,
 };
 use tempfile::TempDir;
 use tree_sitter::{Language, Query};
 
-pub struct HelixQueries<'a> {
-    languages: &'a Languages,
-    checkout: OnceCell<Result<TempDir, String>>,
+/// Shared, read-only view of the Helix query checkout. It owns plain data, so it is `Sync` and
+/// parallel installs can share it. The checkout is fetched at most once.
+pub struct HelixQueries {
+    git: String,
+    rev: String,
+    /// Query names per grammar, copied out of `Languages`.
+    names: BTreeMap<String, Vec<String>>,
+    checkout: OnceLock<Result<TempDir, String>>,
 }
 
-impl<'a> HelixQueries<'a> {
-    pub fn new(languages: &'a Languages) -> Self {
+impl HelixQueries {
+    pub fn new(languages: &Languages) -> Self {
         Self {
-            languages,
-            checkout: OnceCell::new(),
+            git: languages.helix.git.clone(),
+            rev: languages.helix.rev.clone(),
+            names: languages
+                .grammars
+                .keys()
+                .map(|name| (name.clone(), languages.helix_query_names(name).to_vec()))
+                .collect(),
+            checkout: OnceLock::new(),
         }
     }
 
     pub fn revision(&self) -> &str {
-        &self.languages.helix.rev
+        &self.rev
+    }
+
+    /// Whether Helix has any highlight query for this grammar.
+    pub fn has_queries(&self, name: &str) -> bool {
+        self.names.get(name).is_some_and(|names| !names.is_empty())
+    }
+
+    /// Fetches the Helix checkout now, so that concurrent `prepare` calls only read from it.
+    pub fn prefetch(&self, progress: &str) -> Result<(), String> {
+        self.checkout
+            .get_or_init(|| self.fetch(progress))
+            .as_ref()
+            .map(|_| ())
+            .map_err(Clone::clone)
     }
 
     pub fn prepare(
@@ -35,7 +61,7 @@ impl<'a> HelixQueries<'a> {
         language: &Language,
         progress: &str,
     ) -> Result<Option<PreparedQuery>, String> {
-        let names = self.languages.helix_query_names(name);
+        let names = self.names.get(name).map_or(&[][..], Vec::as_slice);
         if names.is_empty() {
             return Ok(None);
         }
@@ -46,7 +72,7 @@ impl<'a> HelixQueries<'a> {
             .map_err(Clone::clone)?;
         let root = checkout.path().join("runtime/queries");
         for name in names {
-            if !root.join(name).join("highlights.scm").is_file() {
+            if !root.join(name).join(QUERY).is_file() {
                 continue;
             }
             let mut collected = QuerySources::default();
@@ -55,7 +81,7 @@ impl<'a> HelixQueries<'a> {
             }) {
                 Ok(_) => {
                     let metadata = InstalledQuery {
-                        git: self.languages.helix.git.clone(),
+                        git: self.git.clone(),
                         commit: self.revision().to_owned(),
                         source_object: None,
                         files: collected.files,
@@ -75,20 +101,15 @@ impl<'a> HelixQueries<'a> {
     }
 
     fn fetch(&self, progress: &str) -> Result<TempDir, String> {
-        let source = &self.languages.helix;
         eprintln!(
             "{progress}: Fetching Helix highlight queries from {} @ {}",
-            source.git, source.rev
+            self.git, self.rev
         );
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let path = temp.path();
-        let git = || {
-            let mut command = Command::new("git");
-            command.arg("-C").arg(path);
-            command
-        };
+        let git = || git_at(path);
         checked(git().args(["init", "--quiet"]))?;
-        checked(git().args(["remote", "add", "origin", &source.git]))?;
+        checked(git().args(["remote", "add", "origin", &self.git]))?;
         checked(git().args(["config", "remote.origin.promisor", "true"]))?;
         checked(git().args(["config", "remote.origin.partialclonefilter", "blob:none"]))?;
         checked(git().args(["sparse-checkout", "set", "--cone", "runtime/queries"]))?;
@@ -98,7 +119,7 @@ impl<'a> HelixQueries<'a> {
             "--depth=1",
             "--filter=blob:none",
             "origin",
-            &source.rev,
+            &self.rev,
         ]))?;
         checked(git().args(["checkout", "--quiet", "--detach", "FETCH_HEAD"]))?;
         Ok(temp)
@@ -129,7 +150,7 @@ impl QuerySources {
         if !self.visiting.insert(name.to_owned()) {
             return Err(format!("Cyclic Helix query inheritance at {name}"));
         }
-        let file = PathBuf::from(name).join("highlights.scm");
+        let file = PathBuf::from(name).join(QUERY);
         let path = root.join(&file);
         let text = fs::read_to_string(&path).map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => format!("Missing Helix query {}", file.display()),
@@ -172,7 +193,7 @@ mod tests {
         ] {
             let folder = root.path().join(name);
             fs::create_dir(&folder).unwrap();
-            fs::write(folder.join("highlights.scm"), body).unwrap();
+            fs::write(folder.join(QUERY), body).unwrap();
         }
         let mut loaded = QuerySources::default();
         loaded.read(root.path(), "robots.txt").unwrap();
