@@ -13,35 +13,51 @@ pub const DEFAULT_THEME: &str = "default";
 /// The built-in theme file. `lu --theme` prints it.
 pub const BUILTIN_SOURCE: &str = include_str!("../runtime/theme.toml");
 
+#[derive(Clone)]
 pub struct Theme {
     styles: HashMap<String, TextStyle>,
 }
 
-/// A theme file in the themes directory.
+/// An inline or included theme.
 pub struct ThemeFile {
     pub path: PathBuf,
     /// The `name` key, or why the file is not a usable theme.
     pub name: Result<String, String>,
-    styles: toml::Table,
+    pub(crate) styles: toml::Table,
 }
 
-/// The theme files in `dir`, sorted by path. A missing directory has none.
-pub fn scan(dir: &Path) -> Vec<ThemeFile> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.extension().is_some_and(|ext| ext == "toml") && path.is_file())
-        .collect();
-    paths.sort();
-    paths
-        .into_iter()
-        .map(|path| {
-            let (name, styles) = parse_theme_file(&path);
-            ThemeFile { path, name, styles }
-        })
-        .collect()
+/// Loads explicit theme files and the TOML files directly inside included directories.
+pub fn scan(includes: impl IntoIterator<Item = PathBuf>) -> Vec<ThemeFile> {
+    let mut files = Vec::new();
+    for include in includes {
+        if include.is_dir() {
+            let entries = match fs::read_dir(&include) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    files.push(ThemeFile {
+                        path: include,
+                        name: Err(error.to_string()),
+                        styles: toml::Table::new(),
+                    });
+                    continue;
+                }
+            };
+            let mut paths: Vec<_> = entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| path.extension().is_some_and(|ext| ext == "toml") && path.is_file())
+                .collect();
+            paths.sort();
+            files.extend(paths.into_iter().map(read_file));
+        } else {
+            files.push(read_file(include));
+        }
+    }
+    files
+}
+
+fn read_file(path: PathBuf) -> ThemeFile {
+    let (name, styles) = parse_theme_file(&path);
+    ThemeFile { path, name, styles }
 }
 
 fn parse_theme_file(path: &Path) -> (Result<String, String>, toml::Table) {
@@ -60,31 +76,23 @@ fn parse_theme_file(path: &Path) -> (Result<String, String>, toml::Table) {
 }
 
 impl Theme {
-    /// Loads the theme called `name`. A theme file in `themes` is applied over the built-in
-    /// styles. `default` is the built-in theme itself, so it needs no file.
-    pub fn load(name: &str, themes: Option<&Path>) -> Result<Self, String> {
-        let depth = ColorDepth::detect(
-            &env::var("TERM").unwrap_or_default(),
-            &env::var("COLORTERM").unwrap_or_default(),
-        );
-        let found = themes.map(scan).unwrap_or_default().into_iter().find(
-            |file| matches!(&file.name, Ok(found) if found == name),
-        );
-        let styles = match found {
-            Some(file) => file.styles,
-            None if name == DEFAULT_THEME => toml::Table::new(),
-            None => {
-                return Err(format!(
-                    "Unknown theme {name}. Theme files live in the themes directory; lu --themes lists them."
-                ));
-            }
-        };
-        Self::with_depth(styles, depth)
+    pub fn load(name: &str, files: Vec<ThemeFile>) -> Result<Self, String> {
+        let found = files.into_iter().find(|file| file.name.as_deref() == Ok(name));
+        match found {
+            Some(file) => Self::with_overrides(file.styles)
+                .map_err(|error| format!("{}: {name}: {error}", file.path.display())),
+            None if name == DEFAULT_THEME => Self::default_theme(),
+            None => Err(format!(
+                "Unknown theme {name}. Check [themes] and lu --themes."
+            )),
+        }
     }
 
-    /// The built-in theme with `user` style tables applied on top.
-    #[cfg(test)]
-    pub fn with_overrides(user: toml::Table) -> Result<Self, String> {
+    pub fn default_theme() -> Result<Self, String> {
+        Self::with_overrides(toml::Table::new())
+    }
+
+    pub(crate) fn with_overrides(user: toml::Table) -> Result<Self, String> {
         let depth = ColorDepth::detect(
             &env::var("TERM").unwrap_or_default(),
             &env::var("COLORTERM").unwrap_or_default(),

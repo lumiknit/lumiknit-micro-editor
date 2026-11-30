@@ -61,7 +61,7 @@ pub struct Symbol {
 pub struct Origin {
     pub path: PathBuf,
     pub offset: usize,
-    version: i32,
+    pub version: i32,
 }
 
 /// The "go to" requests. They share one result shape, so one list and one jump handle all.
@@ -103,6 +103,17 @@ impl Jump {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestId {
+    server: usize,
+    id: u64,
+}
+
+pub struct EditRequest {
+    server: usize,
+    id: Value,
+}
+
 pub enum Event {
     Error(String),
     DiagnosticsChanged,
@@ -111,7 +122,12 @@ pub enum Event {
     Definition(Jump, Origin, Result<Vec<Target>, String>),
     Symbols(PathBuf, Result<Vec<Symbol>, String>),
     Completion(Origin, Positions, Vec<CompletionItem>),
-    Formatting(Origin, Positions, Result<Vec<lsp_types::TextEdit>, String>),
+    Formatting(
+        RequestId,
+        Origin,
+        Positions,
+        Result<Vec<lsp_types::TextEdit>, String>,
+    ),
     Hover(Origin, Result<Option<String>, String>),
     Rename(Encoding, Result<WorkspaceChanges, String>),
     References(Result<Vec<Target>, String>),
@@ -119,7 +135,7 @@ pub enum Event {
     ResolvedAction(Encoding, Result<CodeAction, String>),
     CommandDone(Result<(), String>),
     /// `workspace/applyEdit` from a server, usually after a command ran.
-    ServerEdit(Encoding, Result<WorkspaceChanges, String>),
+    ServerEdit(EditRequest, Encoding, Result<WorkspaceChanges, String>),
 }
 
 pub(super) enum Request {
@@ -601,12 +617,12 @@ impl Lsp {
         })
     }
 
-    fn send(&mut self, ready: Ready, request: Request, params: Value) -> Result<(), String> {
-        if self.servers[ready.server].request(request, params, ready.origin) {
-            Ok(())
-        } else {
-            Err("Language server is disconnected".into())
-        }
+    fn send(&mut self, ready: Ready, request: Request, params: Value) -> Result<RequestId, String> {
+        let server = ready.server;
+        self.servers[server]
+            .request(request, params, ready.origin)
+            .map(|id| RequestId { server, id })
+            .ok_or_else(|| "Language server is disconnected".into())
     }
 
     /// Sends a request about the position at `offset`. `extra` holds the request's other
@@ -629,7 +645,7 @@ impl Lsp {
             }),
             extra,
         );
-        self.send(ready, request, params)
+        self.send(ready, request, params).map(|_| ())
     }
 
     /// Sends a request about the whole document. `extra` is merged into the body as in
@@ -641,7 +657,7 @@ impl Lsp {
         unsupported: &str,
         request: Request,
         extra: Value,
-    ) -> Result<(), String> {
+    ) -> Result<RequestId, String> {
         let ready = self.ready(path, 0, supported, unsupported)?;
         let params = with_extra(
             json!({ "textDocument": { "uri": ready.uri.as_str() } }),
@@ -676,6 +692,7 @@ impl Lsp {
             Request::Symbols,
             json!({}),
         )
+        .map(|_| ())
     }
 
     pub fn completion(
@@ -715,7 +732,7 @@ impl Lsp {
         path: &Path,
         tab_size: usize,
         insert_spaces: bool,
-    ) -> Result<(), String> {
+    ) -> Result<RequestId, String> {
         self.document_request(
             path,
             |caps| caps.formatting,
@@ -723,6 +740,31 @@ impl Lsp {
             Request::Formatting,
             json!({ "options": { "tabSize": tab_size, "insertSpaces": insert_spaces } }),
         )
+    }
+
+    pub fn formatting_pending(&self, request: RequestId) -> bool {
+        self.servers
+            .get(request.server)
+            .and_then(|server| server.requests.get(&request.id))
+            .is_some_and(|(origin, _)| self.document_version(&origin.path) == Some(origin.version))
+    }
+
+    pub fn cancel_formatting(&mut self, request: RequestId) {
+        if let Some(server) = self.servers.get_mut(request.server)
+            && server.requests.remove(&request.id).is_some()
+        {
+            server.notify("$/cancelRequest", json!({ "id": request.id }));
+        }
+    }
+
+    pub fn answer_edit(&self, request: EditRequest, result: &Result<(), String>) {
+        if let Some(server) = self.servers.get(request.server) {
+            let result = match result {
+                Ok(()) => json!({ "applied": true }),
+                Err(reason) => json!({ "applied": false, "failureReason": reason }),
+            };
+            server.reply(&request.id, Ok(result));
+        }
     }
 
     /// The version last sent to the server for `path`, if the document is open.
@@ -816,7 +858,7 @@ impl Lsp {
             },
             "context": { "diagnostics": context_diagnostics, "triggerKind": 1 },
         });
-        self.send(ready, Request::CodeAction, params)
+        self.send(ready, Request::CodeAction, params).map(|_| ())
     }
 
     pub fn resolve_code_action(&mut self, path: &Path, action: &CodeAction) -> Result<(), String> {
@@ -828,6 +870,7 @@ impl Lsp {
         )?;
         let params = serde_json::to_value(action).map_err(|error| error.to_string())?;
         self.send(ready, Request::ResolveCodeAction, params)
+            .map(|_| ())
     }
 
     pub fn execute_command(&mut self, path: &Path, command: &Command) -> Result<(), String> {
@@ -842,6 +885,7 @@ impl Lsp {
             "arguments": command.arguments.clone().unwrap_or_default(),
         });
         self.send(ready, Request::ExecuteCommand, params)
+            .map(|_| ())
     }
 
     pub fn poll(&mut self) -> Vec<Event> {
@@ -904,9 +948,17 @@ impl Lsp {
                     )
                     .map(workspace_changes)
                     .map_err(|error| format!("Invalid edit from server: {error}"));
-                    events.push(Event::ServerEdit(encoding.unwrap_or_default(), edit));
+                    events.push(Event::ServerEdit(
+                        EditRequest {
+                            server: index,
+                            id: id.clone(),
+                        },
+                        encoding.unwrap_or_default(),
+                        edit,
+                    ));
+                } else {
+                    server.answer(id, method, &message["params"]);
                 }
-                server.answer(id, method, &message["params"]);
             } else if method == "$/progress" {
                 let params = &message["params"];
                 let token = params["token"].to_string();
@@ -1011,7 +1063,12 @@ impl Lsp {
                                 },
                                 |error| Err(error.to_owned()),
                             );
-                            events.push(Event::Formatting(origin, positions, result));
+                            events.push(Event::Formatting(
+                                RequestId { server: index, id },
+                                origin,
+                                positions,
+                                result,
+                            ));
                         }
                         Request::Hover => {
                             let result = error.map_or_else(
@@ -1282,7 +1339,10 @@ pub fn workspace_changes(edit: WorkspaceEdit) -> WorkspaceChanges {
             skipped.push(format!("{} (not a local file)", uri.as_str()));
             continue;
         };
-        match files.iter_mut().find(|file| file.path == path) {
+        match files.iter_mut().find(|file| {
+            file.path == path
+                && (file.version.is_none() || version.is_none() || file.version == version)
+        }) {
             Some(file) => {
                 file.edits.extend(edits);
                 file.version = file.version.or(version);

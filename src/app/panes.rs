@@ -363,6 +363,7 @@ impl App {
             &mut comparison.saved_syntax,
             rule,
             &self.store,
+            &self.config.languages,
             &self.config.theme,
         ) {
             self.error(format!("Saved version Tree-sitter: {error}"));
@@ -370,16 +371,16 @@ impl App {
     }
 
     pub(super) fn status_click(&mut self, item: StatusItem) {
-        let id = match item {
-            StatusItem::File | StatusItem::Path => "buffer:switch",
-            StatusItem::Pos => "nav:goto_line",
-            StatusItem::IndentStyle => "edit:show_indentation",
-            StatusItem::GotoPalette => "nav:goto_palette",
-            StatusItem::Lsp => "lsp:diagnostics",
-            StatusItem::Diagnostics => "lsp:diagnostics",
-            StatusItem::Format => "edit:show_indentation",
+        let command = match item {
+            StatusItem::File | StatusItem::Path => const { builtin("buffer:switch") },
+            StatusItem::Pos => const { builtin("nav:goto_line") },
+            StatusItem::IndentStyle => const { builtin("edit:show_indentation") },
+            StatusItem::GotoPalette => const { builtin("nav:goto_palette") },
+            StatusItem::Lsp => const { builtin("lsp:diagnostics") },
+            StatusItem::Diagnostics => const { builtin("lsp:diagnostics") },
+            StatusItem::Format => const { builtin("edit:show_indentation") },
             StatusItem::Selections | StatusItem::Help => return,
         };
-        self.run([builtin(id)]);
+        self.run([command]);
     }
 }

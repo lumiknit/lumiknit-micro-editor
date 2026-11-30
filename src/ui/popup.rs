@@ -1,65 +1,13 @@
-//! Overlays over the editor: the popup in front, the search row, the notifications, and the
-//! diagnostic line. The popups themselves are drawn by `popup::render`.
+//! Popups, notifications and diagnostics over the editor.
 
 use super::{
     Rect,
     screen::{Row, Style},
 };
 use crate::{
-    app::{App, Popup},
-    popup::render::{self, InputLine, Overlay, OverlayRow, paint_input, wrapped_lines},
-    search::Search,
-    app::NoticeLevel,
+    app::{App, NoticeLevel, Popup},
+    popup::render::{self, Overlay, OverlayRow, wrapped_lines},
 };
-use unicode_width::UnicodeWidthStr;
-
-/// The search bar: a dim `/ ` prompt, the query, and on the right the match position, the
-/// marked count, and the keys.
-pub(super) fn search_row(search: &Search, width: usize) -> (Row, u16) {
-    const PROMPT: &str = "/ ";
-    let prompt_width = PROMPT.width();
-    let (current, _) = search.counts();
-    let total = search.total_label();
-    let marked = search.marked_count();
-    let status = if marked > 0 {
-        format!("{current}/{total}  {marked} selected")
-    } else {
-        format!("{current}/{total}")
-    };
-    let hint = if let Some(error) = &search.error {
-        error.clone()
-    } else {
-        format!(
-            "{status}  ↵ Next  ⇧↵ Previous  ↑↓ Move  {} Mark  ⌥↵ All  Esc Done",
-            search.mark_key
-        )
-    };
-    let room = width.saturating_sub(prompt_width);
-    let hint_width = hint.width() + 2;
-    let (input_width, hint) = if hint_width <= room.saturating_sub(12) {
-        (room.saturating_sub(hint_width), hint)
-    } else {
-        let brief = if search.error.is_some() {
-            "Invalid regex".into()
-        } else {
-            status
-        };
-        if brief.width() + 2 <= room.saturating_sub(9) {
-            (room.saturating_sub(brief.width() + 2), brief)
-        } else {
-            (room, String::new())
-        }
-    };
-    let line = InputLine {
-        prefix: String::new(),
-        view: search.input.view(input_width),
-    };
-    let mut row = Row::default();
-    row.push(PROMPT, prompt_width, Style::Dim);
-    let cursor = prompt_width
-        + paint_input(&mut row, &line, Some(&hint), room, Style::Plain);
-    (row, cursor as u16)
-}
 
 /// The widest notice stack, in cells.
 const NOTICE_WIDTH: usize = 72;
@@ -229,7 +177,7 @@ pub(super) fn build_popup(
         Popup::Prompt(prompt) => {
             render::prompt_overlay(editor, theme, prompt.kind.label(), &prompt.input)
         }
-        Popup::Confirm(kind) => render::confirm_overlay(editor, theme, *kind),
+        Popup::Confirm(kind) => render::confirm_overlay(editor, theme, kind),
         Popup::Keys(keys) => render::keys_overlay(editor, theme, keys),
         Popup::Doc(doc) => render::doc_overlay(editor, cursor, theme, doc),
     }

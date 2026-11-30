@@ -6,6 +6,7 @@
 use super::{Anchor, Confirm, Doc, Keys, LineInput, Row as ListRow, TAB_WIDTH, input::View};
 use crate::{
     app::{Completion, files::FileKind},
+    search::Search,
     text::cell_width,
     textutil::display_width,
     theme::Theme,
@@ -97,6 +98,7 @@ pub struct Line {
 pub struct InputLine {
     pub prefix: String,
     pub view: View,
+    width: usize,
 }
 
 /// The preview pane beside a list: its width, and one text line per row.
@@ -425,6 +427,7 @@ fn input_line(input: &LineInput, prefix: &str, right: Option<&str>, width: usize
         input: Some(InputLine {
             prefix: prefix.to_owned(),
             view: input.view(room),
+            width: room,
         }),
         ..Line::default()
     }
@@ -432,7 +435,7 @@ fn input_line(input: &LineInput, prefix: &str, right: Option<&str>, width: usize
 
 /// Paints a text input in `width` cells: the prefix, the text before the selection, the
 /// selection in reverse, the text after it, and `right` at the end. Returns the cursor column.
-pub fn paint_input(
+fn paint_input(
     row: &mut Row,
     line: &InputLine,
     right: Option<&str>,
@@ -445,10 +448,19 @@ pub fn paint_input(
     let selected = display_width(&view.selected, TAB_WIDTH);
     let after = display_width(&view.after, TAB_WIDTH);
     row.push(&line.prefix, prefix, style);
+    if view.more_before {
+        row.push("‹", 1, Style::Dim);
+    }
     row.push(&view.before, before, style);
     row.push(&view.selected, selected, Style::Reverse);
     row.push(&view.after, after, style);
-    let used = prefix + before + selected + after;
+    let mut used = usize::from(view.more_before) + before + selected + after;
+    if view.more_after {
+        row.spaces(line.width.saturating_sub(used + 1), style);
+        row.push("›", 1, Style::Dim);
+        used = line.width;
+    }
+    let used = prefix + used;
     match right.filter(|text| !text.is_empty()) {
         Some(right) => {
             let right_cells = display_width(right, TAB_WIDTH);
@@ -479,6 +491,7 @@ fn simple_box(
     y: usize,
     title: &str,
     lines: Vec<Line>,
+    footer: Option<&str>,
 ) -> Overlay {
     frame(Frame {
         editor,
@@ -492,7 +505,7 @@ fn simple_box(
         list_width: geo.inner_width,
         preview: None,
         scroll: None,
-        footer: None,
+        footer,
         theme,
     })
 }
@@ -529,19 +542,20 @@ pub fn keys_overlay(editor: Rect, theme: &Theme, keys: &Keys) -> Option<Overlay>
         ..Line::default()
     });
     let y = corner_y(&geo, lines.len());
-    Some(simple_box(editor, theme, &geo, y, &keys.title, lines))
+    Some(simple_box(editor, theme, &geo, y, &keys.title, lines, None))
 }
 
 /// A confirm dialog: its question, then the keys it answers to.
-pub fn confirm_overlay(editor: Rect, theme: &Theme, confirm: Confirm) -> Option<Overlay> {
+pub fn confirm_overlay(editor: Rect, theme: &Theme, confirm: &Confirm) -> Option<Overlay> {
     if editor.height == 0 {
         return None;
     }
     let geo = geometry(editor, None, false);
+    let title = confirm.label();
     let mut lines = Vec::new();
     if !geo.framed {
         lines.push(Line {
-            text: confirm.label().to_owned(),
+            text: title.to_string(),
             ..Line::default()
         });
     }
@@ -549,7 +563,7 @@ pub fn confirm_overlay(editor: Rect, theme: &Theme, confirm: Confirm) -> Option<
         text: confirm.actions().into(),
         ..Line::default()
     });
-    Some(simple_box(editor, theme, &geo, geo.y, confirm.label(), lines))
+    Some(simple_box(editor, theme, &geo, geo.y, &title, lines, None))
 }
 
 /// A one-line prompt: the typed text on a row, with the cursor and selection.
@@ -566,7 +580,39 @@ pub fn prompt_overlay(editor: Rect, theme: &Theme, title: &str, input: &LineInpu
         });
     }
     lines.push(input_line(input, "> ", None, geo.inner_width));
-    Some(simple_box(editor, theme, &geo, geo.y, title, lines))
+    Some(simple_box(editor, theme, &geo, geo.y, title, lines, None))
+}
+
+/// The live search input and its current match status in the bottom-right corner.
+pub fn search_overlay(editor: Rect, theme: &Theme, search: &Search) -> Option<Overlay> {
+    if editor.height == 0 {
+        return None;
+    }
+    let geo = geometry(editor, Some(68), false);
+    let (current, _) = search.counts();
+    let total = search.total_label();
+    let marked = search.marked_count();
+    let status = if search.error.is_some() {
+        "Invalid regex".to_owned()
+    } else if marked > 0 {
+        format!("{current}/{total}  {marked} selected")
+    } else {
+        format!("{current}/{total}")
+    };
+    let right = (status.width() + 9 <= geo.inner_width).then_some(status.as_str());
+    let line = input_line(&search.input, "", right, geo.inner_width);
+    let footer = search.error.clone().unwrap_or_else(|| {
+        format!("↵ Next  ⇧↵ Previous  ↑↓ Move  {} Mark  ⌥↵ All  Esc Done", search.mark_key)
+    });
+    Some(simple_box(
+        editor,
+        theme,
+        &geo,
+        corner_y(&geo, 1),
+        "Search",
+        vec![line],
+        Some(&footer),
+    ))
 }
 
 /// A text popup. A corner box holds one line per text line. A cursor card wraps the text
@@ -596,7 +642,7 @@ pub fn doc_overlay(
                 ..Line::default()
             });
             let y = corner_y(&geo, lines.len());
-            Some(simple_box(editor, theme, &geo, y, doc.title, lines))
+            Some(simple_box(editor, theme, &geo, y, doc.title, lines, None))
         }
         Anchor::Cursor => card_overlay(editor, cursor?, theme, &text),
     }
@@ -833,7 +879,26 @@ pub fn wrapped_lines(text: &str, width: usize, limit: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::list_window;
+    use super::{LineInput, Row, Style, input_line, list_window, paint_input};
+    use crate::popup::input::Motion;
+
+    #[test]
+    fn input_marker_stays_at_the_edge_before_the_status() {
+        let mut input = LineInput::default();
+        input.set_text("éabc한글");
+        input.move_to(Motion::LineStart, false);
+        let line = input_line(&input, "", Some("8/9"), 10);
+        let mut row = Row::default();
+        let cursor = paint_input(
+            &mut row,
+            line.input.as_ref().unwrap(),
+            line.shortcut.as_deref(),
+            10,
+            Style::Plain,
+        );
+        assert_eq!(row.plain_text(), "éabc›  8/9");
+        assert_eq!(cursor, 0);
+    }
 
     #[test]
     fn list_window_keeps_selection_centered() {

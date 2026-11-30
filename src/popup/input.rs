@@ -166,8 +166,8 @@ pub fn run_keys(input: &mut LineInput, bound: Option<&[Cmd]>, event: &KeyEvent) 
 /// Keys with no binding: typed text inserts, and Backspace and Delete run their commands.
 fn fallback(input: &mut LineInput, event: &KeyEvent) -> Keyed {
     let command = match event.code {
-        KeyCode::Backspace => builtin("edit:backspace"),
-        KeyCode::Delete => builtin("edit:delete"),
+        KeyCode::Backspace => const { builtin("edit:backspace") },
+        KeyCode::Delete => const { builtin("edit:delete") },
         _ => {
             let changed = match text_input_char(event) {
                 Some(ch) => input.insert(ch.encode_utf8(&mut [0; 4])),
@@ -189,6 +189,8 @@ pub struct View {
     pub before: String,
     pub selected: String,
     pub after: String,
+    pub more_before: bool,
+    pub more_after: bool,
     /// Cells from the left edge of the view to the cursor.
     pub cursor: usize,
 }
@@ -410,6 +412,40 @@ impl LineInput {
     /// The part of the text that fits in `width` cells. The view scrolls so the cursor stays
     /// inside it, with one cell left after the text for the cursor itself.
     pub fn view(&self, width: usize) -> View {
+        let mut room = width;
+        let mut more_before = false;
+        let mut more_after = false;
+        let window = loop {
+            let window = self.window(room);
+            if room <= 1 {
+                break window;
+            }
+            // Reserve a cell per marker and refit the text, keeping the cursor visible.
+            if window.start > 0 && !more_before {
+                more_before = true;
+            } else if window.end < self.text.len() && !more_after {
+                more_after = true;
+            } else {
+                break window;
+            }
+            room -= 1;
+        };
+        let (start, end) = (window.start, window.end);
+        let selection = self.selection();
+        let split_start = selection.start.clamp(start, end);
+        let split_end = selection.end.clamp(start, end);
+        View {
+            before: self.text[start..split_start].to_owned(),
+            selected: self.text[split_start..split_end].to_owned(),
+            after: self.text[split_end..end].to_owned(),
+            more_before,
+            more_after: more_after && end < self.text.len(),
+            cursor: usize::from(more_before)
+                + display_width(&self.text[start..self.cursor], TAB_WIDTH),
+        }
+    }
+
+    fn window(&self, width: usize) -> Range<usize> {
         let room = width.saturating_sub(1);
         let mut start = self.cursor;
         let mut used = 0;
@@ -431,15 +467,7 @@ impl LineInput {
             used += size;
             end = start + offset + glyph.len();
         }
-        let selection = self.selection();
-        let split_start = selection.start.clamp(start, end);
-        let split_end = selection.end.clamp(start, end);
-        View {
-            before: self.text[start..split_start].to_owned(),
-            selected: self.text[split_start..split_end].to_owned(),
-            after: self.text[split_end..end].to_owned(),
-            cursor: display_width(&self.text[start..self.cursor], TAB_WIDTH),
-        }
+        start..end
     }
 }
 
@@ -589,9 +617,32 @@ mod tests {
     fn view_scrolls_to_keep_the_cursor_visible() {
         let input = LineInput::from("abcdefghij");
         let view = input.view(4);
-        assert_eq!(view.before, "hij");
+        assert_eq!(view.before, "ij");
         assert_eq!(view.after, "");
         assert_eq!(view.cursor, 3);
+        assert!(view.more_before);
+        assert!(!view.more_after);
+    }
+
+    #[test]
+    fn view_marks_only_the_edges_with_hidden_text() {
+        let mut input = LineInput::from("abcdefghij");
+        motion(&mut input, Motion::LineStart, false);
+        let view = input.view(5);
+        assert!(!view.more_before);
+        assert!(view.more_after);
+        assert_eq!((view.after.as_str(), view.cursor), ("abcd", 0));
+
+        for _ in 0..6 {
+            motion(&mut input, Motion::Right, false);
+        }
+        let view = input.view(5);
+        assert!(view.more_before && view.more_after);
+        assert_eq!((view.before.as_str(), view.after.as_str(), view.cursor), ("ef", "g", 3));
+
+        let view = input.view(12);
+        assert!(!view.more_before && !view.more_after);
+        assert_eq!((view.before.as_str(), view.after.as_str()), ("abcdef", "ghij"));
     }
 
     #[test]

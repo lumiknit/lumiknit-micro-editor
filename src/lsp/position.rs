@@ -74,6 +74,17 @@ impl Positions {
         })
     }
 
+    /// Text edits must identify exact character boundaries in the negotiated encoding.
+    pub fn edit_range(self, text: &Rope, range: Range) -> Option<std::ops::Range<usize>> {
+        let exact = |position| {
+            self.offset(text, position)
+                .filter(|&offset| self.position(text, offset) == position)
+        };
+        let start = exact(range.start)?;
+        let end = exact(range.end)?;
+        (start <= end).then_some(start..end)
+    }
+
     /// Incremental `didChange` content changes. `text` is the document after `change`.
     pub(super) fn changes(self, change: &ChangeSet, text: &Rope) -> Vec<Value> {
         let mut before = change.before.clone();

@@ -8,7 +8,7 @@ pub const COMMANDS: &[Def] = &[
         run: |app| {
             let mut search = crate::search::Search::new(app.buffer());
             // The search bar's hint names the key that marks matches, as the keymap has it.
-            if let Some(key) = app.shortcut(builtin("edit:select_next_occurrence"), false) {
+            if let Some(key) = app.shortcut(const { builtin("edit:select_next_occurrence") }, false) {
                 search.mark_key = key.to_owned();
             }
             app.search = Some(search);

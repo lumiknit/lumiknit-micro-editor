@@ -781,6 +781,11 @@ impl Keymap {
             .map(String::as_str)
     }
 
+    pub fn input_commands(&self, key: Key, selected: bool) -> Option<&[Cmd]> {
+        let node = self.root.0.children.get(&key)?;
+        Some(node.action(selected)?.commands())
+    }
+
     /// The node `key` leads to from `prefix` (the root when `None`). In a pending sequence,
     /// Space with no binding of its own runs the prefix key's own command, when it has one.
     pub fn advance(&self, prefix: Option<&Prefix>, key: Key) -> Option<Prefix> {

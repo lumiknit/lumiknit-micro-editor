@@ -1,4 +1,4 @@
-use super::install::LoadedGrammar;
+use super::install::{LoadedGrammar, Store};
 use crate::{
     edit::{ChangeSet, Replacement, TextEdit, apply_batch},
     theme::{TextStyle, Theme},
@@ -6,11 +6,11 @@ use crate::{
 use ropey::{Rope, RopeSlice};
 use std::{
     cmp::Reverse,
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     ops::Range,
     rc::Rc,
 };
-use tree_sitter::{InputEdit, Node, Parser, Point, QueryCursor, StreamingIterator, Tree};
+use tree_sitter::{InputEdit, Node, Parser, Point, Query, QueryCursor, StreamingIterator, Tree};
 
 #[derive(PartialEq, Eq)]
 pub struct Highlight {
@@ -22,6 +22,7 @@ pub struct Highlight {
 const CACHE_ENTRIES: usize = 4;
 /// Lines computed beyond each side of a request, so small scrolls hit the cache.
 const MIN_MARGIN_LINES: usize = 100;
+const PRIORITY_STRIDE: usize = 1_000_000;
 
 pub struct Syntax {
     tree: Option<Tree>,
@@ -29,6 +30,7 @@ pub struct Syntax {
     version: usize,
     primary: HighlightParser,
     markdown_inline: Option<HighlightParser>,
+    injections: Option<InjectionHighlighter>,
 }
 
 struct HighlightParser {
@@ -37,18 +39,21 @@ struct HighlightParser {
     /// Trees of markdown fragments from the last query, keyed by their text.
     /// Survives edits, so unchanged fragments are not reparsed.
     fragments: Vec<(String, Tree)>,
-    // The parser and trees are dropped before unloading the native library.
     loaded: LoadedGrammar,
 }
 
 type Span = (Range<usize>, TextStyle, usize);
 
+struct InjectionHighlighter {
+    store: Store,
+    grammars: BTreeMap<String, String>,
+    theme: Theme,
+    parsers: HashMap<String, HighlightParser>,
+}
+
 impl HighlightParser {
     fn new(loaded: LoadedGrammar, theme: &Theme) -> Result<Self, String> {
-        let mut parser = Parser::new();
-        parser
-            .set_language(&loaded.grammar.language)
-            .map_err(|error| error.to_string())?;
+        let parser = loaded.parser()?;
         let capture_styles = loaded.query.as_ref().map_or_else(Vec::new, |query| {
             query
                 .capture_names()
@@ -70,6 +75,7 @@ impl HighlightParser {
         tree: &Tree,
         visible: Range<usize>,
         offset: usize,
+        priority: usize,
         spans: &mut Vec<Span>,
     ) {
         let Some(query) = &self.loaded.query else {
@@ -90,7 +96,11 @@ impl HighlightParser {
             let start = capture.node.start_byte().max(visible.start);
             let end = capture.node.end_byte().min(visible.end);
             if start < end {
-                spans.push((offset + start..offset + end, style, matched.pattern_index));
+                spans.push((
+                    offset + start..offset + end,
+                    style,
+                    priority + matched.pattern_index,
+                ));
             }
         }
     }
@@ -125,7 +135,7 @@ impl HighlightParser {
                     if let Some((source, tree)) = entry {
                         let local = visible.start.saturating_sub(range.start)
                             ..visible.end.min(range.end) - range.start;
-                        self.collect(fragment, &tree, local, range.start, spans);
+                        self.collect(fragment, &tree, local, range.start, PRIORITY_STRIDE, spans);
                         used.push((source, tree));
                     }
                 } else if cursor.goto_first_child_for_byte(visible.start).is_some() {
@@ -143,6 +153,97 @@ impl HighlightParser {
         }
         self.fragments = used;
     }
+}
+
+impl HighlightParser {
+    fn parse_fragment(&mut self, fragment: RopeSlice<'_>) -> Option<Tree> {
+        let source = fragment.to_string();
+        if let Some((_, tree)) = self.fragments.iter().find(|(cached, _)| cached == &source) {
+            return Some(tree.clone());
+        }
+        let tree = parse(&mut self.parser, fragment, None)?;
+        self.fragments.push((source, tree.clone()));
+        if self.fragments.len() > 64 {
+            self.fragments.remove(0);
+        }
+        Some(tree)
+    }
+}
+
+impl InjectionHighlighter {
+    fn collect(
+        &mut self,
+        query: &Query,
+        fixed_languages: &[Option<&str>],
+        text: &Rope,
+        host_tree: &Tree,
+        visible: Range<usize>,
+        spans: &mut Vec<Span>,
+    ) {
+        let Some(content_capture) = query.capture_index_for_name("injection.content") else {
+            return;
+        };
+        let language_capture = query.capture_index_for_name("injection.language");
+        let mut cursor = QueryCursor::new();
+        cursor.set_byte_range(visible.clone());
+        let mut matches = cursor.matches(query, host_tree.root_node(), |node: Node| {
+            text.byte_slice(node.byte_range())
+                .chunks()
+                .map(str::as_bytes)
+        });
+        let mut ranges = Vec::new();
+        while let Some(matched) = matches.next() {
+            let mut language = fixed_languages
+                .get(matched.pattern_index)
+                .and_then(|language| *language)
+                .map(str::to_owned);
+            let mut content = Vec::new();
+            for capture in matched.captures() {
+                if capture.index == content_capture {
+                    content.push(capture.node.byte_range());
+                } else if Some(capture.index) == language_capture {
+                    language = Some(text.byte_slice(capture.node.byte_range()).to_string());
+                }
+            }
+            let Some(language) = language else {
+                continue;
+            };
+            let Some(grammar) = self.grammars.get(&injection_key(&language)).cloned() else {
+                continue;
+            };
+            for range in content {
+                if range.start < visible.end && visible.start < range.end {
+                    ranges.push((grammar.clone(), range));
+                }
+            }
+        }
+
+        for (grammar, range) in ranges {
+            if !self.parsers.contains_key(&grammar)
+                && let Ok(Some(loaded)) = self.store.load(&grammar, None)
+                && let Ok(parser) = HighlightParser::new(loaded, &self.theme)
+            {
+                self.parsers.insert(grammar.clone(), parser);
+            }
+            let Some(parser) = self.parsers.get_mut(&grammar) else {
+                continue;
+            };
+            let fragment = text.byte_slice(range.clone());
+            let Some(tree) = parser.parse_fragment(fragment) else {
+                continue;
+            };
+            let local =
+                visible.start.saturating_sub(range.start)..visible.end.min(range.end) - range.start;
+            parser.collect(fragment, &tree, local, range.start, 0, spans);
+        }
+    }
+}
+
+fn injection_key(name: &str) -> String {
+    name.chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 impl Syntax {
@@ -224,7 +325,24 @@ impl Syntax {
             version,
             primary,
             markdown_inline: None,
+            injections: None,
         })
+    }
+
+    pub fn enable_injections(
+        &mut self,
+        store: Store,
+        grammars: BTreeMap<String, String>,
+        theme: &Theme,
+    ) {
+        if self.primary.loaded.injection_query.is_some() {
+            self.injections = Some(InjectionHighlighter {
+                store,
+                grammars,
+                theme: theme.clone(),
+                parsers: HashMap::new(),
+            });
+        }
     }
 
     pub fn set_markdown_inline(
@@ -280,10 +398,29 @@ impl Syntax {
         let band = lines.start.saturating_sub(margin)..(lines.end + margin).min(line_count);
         let visible = text.line_to_byte(band.start)..text.line_to_byte(band.end);
         let mut spans = Vec::new();
-        self.primary
-            .collect(text.slice(..), tree, visible.clone(), 0, &mut spans);
+        self.primary.collect(
+            text.slice(..),
+            tree,
+            visible.clone(),
+            0,
+            2 * PRIORITY_STRIDE,
+            &mut spans,
+        );
         if let Some(inline) = &mut self.markdown_inline {
-            inline.collect_markdown_inline(text, tree, visible, &mut spans);
+            inline.collect_markdown_inline(text, tree, visible.clone(), &mut spans);
+        }
+        if let (Some(query), Some(injections)) = (
+            self.primary.loaded.injection_query.clone(),
+            self.injections.as_mut(),
+        ) {
+            injections.collect(
+                &query,
+                self.primary.loaded.injection_languages,
+                text,
+                tree,
+                visible,
+                &mut spans,
+            );
         }
         convert_to_chars(text, &mut spans);
         let highlights: Rc<[Highlight]> = Rc::from(resolve_overlaps(&spans));

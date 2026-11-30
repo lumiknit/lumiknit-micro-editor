@@ -4,11 +4,14 @@
 # Theme scopes and colors: lu --theme. Available themes: lu --themes
 # Effective keys: lu --keys
 
-# Theme name. Built-in: "default". Other names load ~/.lu/themes/NAME.toml by its name key.
+# Theme name. Built-in: "default". Define more themes under [themes.NAME].
 theme = "default"
 
+[themes]
+includes = [] # TOML files or directories, relative to config.toml. Example: ["themes"]
+
 [editor]
-undo_limit = 1000 # Number of undo groups per buffer. 0 disables undo.
+undo_limit = 2048 # Number of undo groups per buffer. 0 disables undo.
 atomic_save = true # true: save through a temp file and rename it over the target. false: always rewrite the target in place.
 
 # Per-language settings: indentation, auto pairs, comments, save hooks, formatter and LSP.
@@ -27,6 +30,11 @@ atomic_save = true # true: save through a temp file and rename it over the targe
 #[languages.go]
 #tab_size = 8
 #lsp = { enabled = false }  # or command = ["gopls", "serve"] to replace the server
+#
+# Prebuilt Tree-sitter files take precedence over the grammar's Git repository.
+#[grammar.go]
+#wasm = "https://example.org/tree-sitter-go.wasm"
+#scm = "https://example.org/highlights.scm"
 
 [view]
 wrap = true # Wrap long logical lines.
@@ -45,7 +53,7 @@ modified = "▍"
 deleted = "▔"
 
 [ui]
-cursor_in = 0 # Keep this many rows above and below the cursor when possible.
+cursor_in = 4 # Keep this many rows above and below the cursor when possible.
 # Available items: file, path, pos, indent_style, goto_palette, lsp, diagnostics, selections, format.
 # Left shows the buffer state marker and path (path truncates from the left). Right shows the
 # LSP spinner, error and warning counts, the selection count, the encoding, CRLF and a non-default

@@ -78,16 +78,17 @@ lu in a project folder to list its files completely.
 and the explorer shows whether they are on. The query row counts `matched / total`.
 Grep shows `searching… N` while it runs and `N+` when it stops at 1000 matches.
 
-Popup queries and prompts (the finder, the explorer, the search bar, and the
+Popup queries and prompts (the finder, the explorer, search, and the
 replace, shell, rename, and go-to prompts) are one-line inputs. Every ordinary key
 acts inside the input: Left, Right, Ctrl+Left, Home, End, and Shift to select, Backspace,
 Delete, Ctrl+A, Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+Z. Only vertical movement (Up, Down, the
 page keys, Alt+J and Alt+K) acts on the items: it moves the list selection, or in the
-search bar steps through the matches. `Enter` accepts and `Esc` closes.
+search box steps through the matches. `Enter` accepts and `Esc` closes. A `‹` or `›`
+in an input shows that more text is hidden on that side.
 
-The search bar starts with a `/ ` prompt. Its right side shows the match position,
-the number of marked matches as `N selected`, and the keys. Past 10,000 matches the
-total shows as `10000+`.
+Search opens a box at the bottom right of the active pane. The input row shows the match
+position and the number of marked matches as `N selected`. Key hints appear along the
+bottom edge. Past 10,000 matches the total shows as `10000+`.
 
 A leading space turns off the prefixes, so `" /abs/path"` (space, then the
 path) opens that file by absolute location. Relative paths and `~/...` also
@@ -283,6 +284,7 @@ header.
 | --- | --- |
 | `>buffer:new` | Open the file prompt. |
 | `>buffer:scratch` | New unnamed buffer. |
+| `>file:save_as` | Save to a path. When the path changes, detect the language from the new file name and apply its grammar and settings. |
 | `>buffer:reload` | Reload the current buffer from disk. Asks first when the buffer has unsaved changes. |
 | `>buffer:reload_all` | Reload all file-backed buffers from disk. Asks first when any has unsaved changes. |
 | `>buffer:reopen_with_encoding` | Pick an encoding and read the current file from disk in it. Asks first when the buffer has unsaved changes. |
@@ -299,7 +301,7 @@ and modification time:
   (buffer:reload to discard)`.
 - A file that was deleted gets a warning.
 
-Saving a buffer whose file changed on disk asks `Overwrite the file on disk?` first. `y`
+Saving a buffer whose file changed on disk asks for confirmation before overwriting it. `y`
 overwrites the file. `n` or Esc cancels the save, and `buffer:reload` discards your changes
 and loads the file.
 
@@ -320,8 +322,11 @@ Set them in `[languages.default]` for all files, or in `[languages.NAME]` for on
 `format_on_save`, the formatter runs as a background shell job or a language-server request,
 and the save waits for it, then writes. If the formatter fails or is not available, lu
 shows a warning and still saves the buffer. Esc stops a shell formatter, and that cancels
-the save too. `format_on_save` applies to `file:save` of a file that already has its path.
-It is not run by `file:save_all`, or when saving to a new path.
+the save too. If a language-server request becomes stale, the server disconnects, or it
+takes more than ten seconds, lu saves the current buffer without formatting. Formatting
+runs on single-buffer saves to their existing paths, including Save and close. Bulk saves
+and Save As to a new path run only the synchronous save hooks. The close and quit prompts
+wait for the requested writes to succeed.
 
 How the file is written:
 
@@ -446,12 +451,12 @@ Keys > Left Option key to "Esc+".
 | `lu --keys` | Default and configured keybindings by key sequence. |
 | `lu --config` | Commented base configuration. |
 | `lu --theme` | The built-in theme file, `default`. |
-| `lu --themes` | The built-in theme and the theme files in `~/.lu/themes`. |
+| `lu --themes` | Built-in, inline, and included themes. |
 | `lu --home-dir` | The app home folder in use, and whether it exists yet. |
 | `lu --languages [TARGET]` | Check grammar, language server, and formatter availability. |
 | `lu --language NAME` | Show a language's built-in configuration. |
 | `lu --grammars` | Inspect installed Tree-sitter grammars. |
-| `lu --update-grammars NAME` | Update one grammar, installed grammars, or all grammars. Installs run in parallel; `JOBS=N` sets the worker count. `CC` and `CXX` may hold a multi-word command, such as `CC="zig cc"`, split on whitespace. |
+| `lu --update-grammars NAME` | Update one grammar, installed grammars, or all grammars. `JOBS=N` sets the worker count. |
 
 ## Files and the app home
 
@@ -460,8 +465,7 @@ Set `LU_HOME` to use another folder. `lu --home-dir` prints the folder in use.
 
 ```text
 ~/.lu/
-  config.toml      settings and keymaps (lu --config for the defaults)
-  themes/*.toml    theme files, selected by name
+  config.toml      settings, keymaps, and themes (lu --config for the defaults)
   tree-sitter/     installed grammars (lu --update-grammars)
 ```
 
@@ -469,30 +473,60 @@ If lu finds no home folder (no `HOME`, and no `USERPROFILE` on Windows), it stop
 you to set `LU_HOME`. `LUMIKNIT_CONFIG`, `LUMIKNIT_DATA_DIR` and the XDG variables are no
 longer read.
 
-Grammars installed by an earlier version are in `~/.local/share/lumiknit-editor/tree-sitter`.
-Move that folder to `~/.lu/tree-sitter` to keep them; otherwise lu installs them again.
+## Tree-sitter grammars
+
+`lu --update-grammars NAME` installs a Wasm parser and its highlight query. Set
+`wasm` and optionally `scm` under `[grammar.NAME]` to fetch prebuilt files over HTTP(S).
+If a configured download fails or the files fail validation, lu falls back to `git`
+and `rev` when both are set. Built-in grammars inherit their repository settings.
+Use `[languages.NAME] grammar = "GRAMMAR"` to associate a language with a grammar of a
+different name.
+
+```toml
+[grammar.example]
+wasm = "https://example.org/releases/tree-sitter-example.wasm"
+scm = "https://example.org/releases/highlights.scm"
+git = "https://example.org/tree-sitter-example.git"
+rev = "v1.0.0"
+
+[languages.example]
+suffixes = [".example"]
+```
+
+The download path uses `curl`. The repository path requires `git`, the Tree-sitter CLI
+with `build --wasm`, and a checkout containing generated `src/grammar.json` and `src/parser.c`.
+The CLI may fetch its WASI SDK and Binaryen on the first build. Set `subpath` for a grammar
+in a subdirectory. If a prebuilt module exports `tree_sitter_` followed by a different name,
+set `symbol` to the full export name. Without an `scm` URL, a prebuilt parser provides a
+syntax tree, and `[languages.NAME] highlights` can point at a local query.
+
+If `lu --grammars` reports that an older grammar needs reinstallation, run
+`lu --update-grammars installed` to replace the active installations with Wasm.
 
 ## Themes
 
 `theme = "NAME"` at the top of `config.toml` picks the theme. The default is `"default"`,
-the built-in theme that `lu --theme` prints. `lu --themes` lists it and the theme files.
+the built-in theme that `lu --theme` prints. `lu --themes` lists the available names.
 
-A theme file is `~/.lu/themes/NAME.toml`. It starts with `name = "NAME"` and then uses the
-same tables as the built-in theme: syntax scopes at the top level, and the groups `[markup]`,
-`[diff]`, `[ui]`, `[diagnostic]`, `[notification]` and `[file_list]`. Its styles are applied
-over the built-in theme one scope at a time, and a style replaces the built-in style of its
-scope as a whole. An unknown theme name, or a theme file with an error, shows an error
-notification and uses the default theme.
+Define a theme under `[themes.NAME]`. It uses the same styles and groups as the built-in
+theme. Each style replaces the built-in style for that scope. If the selected theme is
+unknown or invalid, the editor shows an error notification and uses the built-in default.
+
+`[themes] includes` accepts TOML files and directories, relative to `config.toml` or
+absolute. A directory contributes its immediate `*.toml` files. Each external theme file
+starts with `name = "NAME"` followed by its styles and groups. Inline themes take precedence
+over included themes of the same name. To keep using `~/.lu/themes/`, set
+`includes = ["themes"]` under `[themes]`.
 
 The newer scopes are `[notification] info`, `[ui] "status.modified"` and
 `"status.read_only"` (the buffer state marker), and `[ui] "search.marked"` (matches marked
-in the search bar). `[ui] "whitespace"` colors the `·` and `→` marks inside selections.
+in the search box). `[ui] "whitespace"` colors the `·` and `→` marks inside selections.
 `[ui] "gutter.eof"` colors the `~` that marks the rows below the last line (default gray).
 
 ```toml
-name = "night"
+theme = "night"
 
-[diagnostic]
+[themes.night.diagnostic]
 "error" = { fg = "#ff6b6b", underline = { style = "curl", color = "#ff6b6b" } }
 ```
 

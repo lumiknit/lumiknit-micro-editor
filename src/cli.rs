@@ -11,7 +11,6 @@ use crate::{
     paths,
     syntax::{config::Languages, install::Store},
     textutil::parse_location,
-    theme,
 };
 use clap::Parser;
 use std::{
@@ -68,7 +67,7 @@ pub struct Cli {
     /// Read the editor guide.
     #[arg(short = 'g', long, group = "mode")]
     guide: bool,
-    /// Print the app home directory, which holds config.toml, themes and grammars.
+    /// Print the app home directory, which holds config.toml and grammars.
     #[arg(long, group = "mode")]
     home_dir: bool,
     /// List managed Tree-sitter grammars.
@@ -390,20 +389,18 @@ fn key_report() -> Result<String, Error> {
 }
 
 fn themes_report() -> Result<String, Error> {
-    let dir = paths::themes()?;
-    let built_in = vec!["default".to_owned(), "built-in (lu --theme)".to_owned()];
-    let files = theme::scan(&dir).into_iter().map(|file| {
-        let path = file.path.display().to_string();
-        match file.name {
-            Ok(name) => vec![name, path],
-            Err(error) => vec!["-".to_owned(), path, format!("not a theme: {error}")],
-        }
-    });
-    let note = format!(
-        "\nTheme files live in {}. Select one with theme = \"NAME\" in config.toml.\n",
-        dir.display()
-    );
-    Ok(table(&["Name", "File"], std::iter::once(built_in).chain(files)) + &note)
+    let built_in = vec!["default".into(), "built-in (lu --theme)".into(), String::new()];
+    let files = Config::theme_files(&paths::config()?)?
+        .into_iter()
+        .map(|file| {
+            let path = file.path.display().to_string();
+            match file.name {
+                Ok(name) => vec![name, path, String::new()],
+                Err(error) => vec!["-".into(), path, error],
+            }
+        });
+    let note = "\nSelect a theme with theme = \"NAME\" in config.toml.\n";
+    Ok(table(&["Name", "File", "Error"], std::iter::once(built_in).chain(files)) + note)
 }
 
 fn update_grammars(target: &str) -> Result<(), Error> {
@@ -613,8 +610,8 @@ fn language_defaults(name: &str) -> Result<String, Error> {
     if let Some(grammar) = &rule.grammar
         && let Some(source) = languages.grammars.get(grammar)
     {
-        writeln!(output, "\n[grammar.{}]", toml::Value::String(grammar.clone()))?;
-        write!(output, "{}", toml::to_string(source)?)?;
+        let grammars = BTreeMap::from([(grammar, source)]);
+        write!(output, "\n{}", toml::to_string(&BTreeMap::from([("grammar", grammars)]))?)?;
     }
     Ok(output)
 }
@@ -622,6 +619,16 @@ fn language_defaults(name: &str) -> Result<String, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn language_report_keeps_repository_queries_inside_the_grammar_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, language_defaults("git-commit").unwrap()).unwrap();
+        let config = Config::load(&path).unwrap();
+        let query = config.languages.grammars["gitcommit"].query.as_ref().unwrap();
+        assert_eq!(query.path, Path::new("crates/grammars/src/gitcommit/highlights.scm"));
+    }
 
     #[test]
     fn bare_option_names_are_files() {

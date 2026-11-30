@@ -472,9 +472,8 @@ impl App {
     /// The commands the keymap binds to `event` in a text input, such as a popup's query or
     /// the search bar. `None` when the key is unbound. `selected` is whether the input has a
     /// selection, which picks the binding for that case.
-    pub(super) fn input_commands(&self, event: KeyEvent, selected: bool) -> Option<Vec<Cmd>> {
-        let prefix = self.config.keymap.advance(None, event.into())?;
-        Some(prefix.action(selected)?.commands().to_vec())
+    pub(super) fn input_commands(&self, event: KeyEvent, selected: bool) -> Option<&[Cmd]> {
+        self.config.keymap.input_commands(event.into(), selected)
     }
 
     /// A key for the open popup. The keymap turns the key into commands, which the popup
@@ -495,7 +494,7 @@ impl App {
             ),
             _ => (Rc::from(Vec::new()), None),
         };
-        let outcome = popup.key(event, bound.as_deref(), &rows);
+        let outcome = popup.key(event, bound, &rows);
         self.popup_outcome(popup, outcome);
     }
 
@@ -763,10 +762,7 @@ impl App {
             Answer::Save => {
                 let result = match kind {
                     Confirm::Quit => self.save_all_and_quit(),
-                    Confirm::CloseBuffer => self
-                        .require_path()
-                        .and_then(|path| self.save_current(path, false))
-                        .and_then(|()| self.close_buffer()),
+                    Confirm::CloseBuffer => self.save_and_close(),
                     _ => {
                         self.popup = Some(Popup::Confirm(kind));
                         return;

@@ -266,6 +266,11 @@ impl Buffer {
         self.version
     }
 
+    /// Keeps replies for the previous buffer text stale after reloading this document.
+    pub fn advance_version_from(&mut self, previous: &Self) {
+        self.version = previous.version + 1;
+    }
+
     /// The text as last read or saved. `None` for an unnamed buffer that was never saved.
     pub fn saved_text(&self) -> Option<&Rope> {
         self.saved.as_ref()
@@ -288,13 +293,9 @@ impl Buffer {
     }
 
     /// Whether the text can be saved in `encoding`. Otherwise a save fails.
+    #[cfg(test)]
     pub fn can_encode(&self, encoding: TextEncoding) -> bool {
         encode(&self.text.to_string(), encoding).is_some()
-    }
-
-    /// Sets the encoding without saving. A save writes the file in it.
-    pub fn set_encoding(&mut self, encoding: TextEncoding) {
-        self.encoding = encoding;
     }
 
     /// Whether the file on disk still matches the last read or save, by size and modification
@@ -350,6 +351,7 @@ impl Buffer {
     }
 
     /// Saves in the buffer's encoding. See `save_as` for `atomic`.
+    #[cfg(test)]
     pub fn save(&mut self, path: PathBuf, force: bool, atomic: bool) -> io::Result<()> {
         self.save_as(path, force, self.encoding, atomic)
     }

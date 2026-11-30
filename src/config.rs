@@ -2,7 +2,7 @@ use crate::{
     keymap::{Keymap, KeymapConfig},
     layout::ViewOptions,
     syntax::config::{GrammarOverride, Languages},
-    theme::{DEFAULT_THEME, Theme},
+    theme::{self, Theme, ThemeFile},
 };
 use serde::Deserialize;
 use std::{collections::BTreeMap, fs, io, num::NonZeroUsize, path::Path};
@@ -107,6 +107,7 @@ pub struct EditorSettings {
 #[serde(deny_unknown_fields)]
 struct ConfigFile {
     theme: String,
+    themes: ThemeConfig,
     editor: EditorSettings,
     view: ViewOptions,
     ui: UiOptions,
@@ -118,6 +119,37 @@ struct ConfigFile {
     /// `[languages.default]` applies to every language. `[languages.NAME]` applies to one.
     #[serde(default)]
     languages: BTreeMap<String, toml::Table>,
+}
+
+#[derive(Deserialize)]
+struct ThemeConfig {
+    includes: Vec<String>,
+    #[serde(flatten)]
+    inline: BTreeMap<String, toml::Table>,
+}
+
+impl ThemeConfig {
+    fn files(self, path: &Path) -> Vec<ThemeFile> {
+        let mut files = self.included_files(path);
+        files.extend(self.inline.into_iter().map(|(name, styles)| ThemeFile {
+            path: path.to_owned(),
+            name: Ok(name),
+            styles,
+        }));
+        files
+    }
+
+    fn included_files(&self, path: &Path) -> Vec<ThemeFile> {
+        let base = path.parent().unwrap_or(Path::new("."));
+        theme::scan(self.includes.iter().map(|include| base.join(include)))
+    }
+
+    fn load(mut self, name: &str, path: &Path) -> Result<Theme, String> {
+        if let Some(styles) = self.inline.remove(name) {
+            return Theme::with_overrides(styles);
+        }
+        Theme::load(name, self.included_files(path))
+    }
 }
 
 pub struct Config {
@@ -148,32 +180,44 @@ pub fn merge(base: &mut toml::Value, over: toml::Value) {
 }
 
 impl Config {
-    /// Loads the config file at `path`; a missing file means the defaults. Theme files come
-    /// from the app home's themes directory.
-    pub fn load(path: &Path) -> Result<Self, String> {
+    fn read(path: &Path) -> Result<ConfigFile, String> {
         let user = match fs::read_to_string(path) {
             Ok(contents) => toml::from_str(&contents).map_err(|error| error.to_string())?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => toml::Table::new(),
             Err(error) => return Err(error.to_string()),
         };
-        let themes = crate::paths::themes().ok();
-        Self::compile(user, path.parent().unwrap_or(Path::new(".")), themes.as_deref())
+        Self::merge_user(user)
+    }
+
+    pub fn load(path: &Path) -> Result<Self, String> {
+        Self::compile(Self::read(path)?, path)
+    }
+
+    pub fn theme_files(path: &Path) -> Result<Vec<ThemeFile>, String> {
+        Ok(Self::read(path)?.themes.files(path))
     }
 
     pub fn defaults() -> Result<Self, String> {
-        Self::compile(toml::Table::new(), Path::new("."), None)
+        Self::compile(
+            Self::merge_user(toml::Table::new())?,
+            Path::new("config.toml"),
+        )
     }
 
-    fn compile(user: toml::Table, base: &Path, themes: Option<&Path>) -> Result<Self, String> {
+    fn merge_user(user: toml::Table) -> Result<ConfigFile, String> {
         let mut merged = toml::Value::Table(
             toml::from_str(DEFAULT_CONFIG).map_err(|error| format!("Default config: {error}"))?,
         );
         merge(&mut merged, toml::Value::Table(user));
-        let file: ConfigFile = merged.try_into().map_err(|error| error.to_string())?;
+        merged.try_into().map_err(|error| error.to_string())
+    }
+
+    fn compile(file: ConfigFile, path: &Path) -> Result<Self, String> {
+        let base = path.parent().unwrap_or(Path::new("."));
         let keymap = Keymap::compile(&file.keymap)?;
-        let (theme, theme_error) = match Theme::load(&file.theme, themes) {
+        let (theme, theme_error) = match file.themes.load(&file.theme, path) {
             Ok(theme) => (theme, None),
-            Err(error) => (Theme::load(DEFAULT_THEME, None)?, Some(error)),
+            Err(error) => (Theme::default_theme()?, Some(error)),
         };
         Ok(Self {
             settings: Settings {
@@ -199,6 +243,10 @@ mod tests {
         toml::from_str(source).unwrap()
     }
 
+    fn compile(user: toml::Table) -> Result<Config, String> {
+        Config::compile(Config::merge_user(user)?, Path::new("config.toml"))
+    }
+
     #[test]
     fn default_config_deserializes_with_every_field() {
         // Missing or unknown fields fail here, so the default file stays complete.
@@ -210,7 +258,7 @@ mod tests {
     #[test]
     fn defaults_come_from_the_default_config() {
         let config = Config::defaults().unwrap();
-        assert_eq!(config.settings.editor.undo_limit, 1000);
+        assert_eq!(config.settings.editor.undo_limit, 2048);
         assert!(config.settings.editor.atomic_save);
         assert_eq!(config.settings.view.gutter.error, "×");
         assert_eq!(config.settings.ui.status_bar_left.len(), 1);
@@ -220,9 +268,12 @@ mod tests {
 
     #[test]
     fn atomic_save_can_be_turned_off_in_the_editor_table() {
-        let config = Config::compile(table("[editor]\natomic_save = false\n"), Path::new("."), None).unwrap();
+        let config = compile(table("[editor]\natomic_save = false\n")).unwrap();
         assert!(!config.settings.editor.atomic_save);
-        assert_eq!(config.settings.editor.undo_limit, 1000);
+        assert_eq!(
+            config.settings.editor.undo_limit,
+            Config::defaults().unwrap().settings.editor.undo_limit
+        );
     }
 
     #[test]
@@ -231,7 +282,7 @@ mod tests {
             "[view]\nwrap = false\n[view.gutter]\nerror = \"E\"\n\
              [ui]\nstatus_bar_left = [\"file\"]\n",
         );
-        let config = Config::compile(user, Path::new("."), None).unwrap();
+        let config = compile(user).unwrap();
         assert!(!config.settings.view.wrap);
         assert_eq!(config.settings.view.gutter.error, "E");
         assert!(config.settings.view.gutter.diff);
@@ -251,48 +302,54 @@ mod tests {
     #[test]
     fn one_invalid_binding_makes_the_whole_user_config_an_error() {
         let user = table("[keymap.groups.user.any]\n\"ctrl+bogus\" = \"file:save\"\n\"ctrl+j\" = \"file:save\"\n");
-        assert!(Config::compile(user, Path::new("."), None).is_err());
+        assert!(compile(user).is_err());
     }
 
     #[test]
     fn theme_files_are_selected_by_name_and_unknown_names_fall_back() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("themes")).unwrap();
         std::fs::write(
-            dir.path().join("night.toml"),
+            dir.path().join("themes/night.toml"),
             "name = \"night\"\n[file_list]\ndirectory = { fg = \"red\" }\n",
         )
         .unwrap();
         let default = Config::defaults().unwrap().theme;
         let directory = |theme: &Theme| theme.style("file_list.directory");
 
-        let config = Config::compile(
-            table("theme = \"night\""),
-            Path::new("."),
-            Some(dir.path()),
-        )
-        .unwrap();
+        let path = dir.path().join("config.toml");
+        let source = r#"
+        theme = "night"
+        [themes]
+        includes = ["themes"]
+        [themes.day.file_list]
+        directory = { fg = "green" }
+        "#;
+        std::fs::write(&path, source).unwrap();
+        let config = Config::load(&path).unwrap();
         assert!(config.theme_error.is_none());
         assert_ne!(directory(&config.theme), directory(&default));
         assert_eq!(config.theme.style("file_list.symlink"), default.style("file_list.symlink"));
 
-        let config = Config::compile(
-            table("theme = \"missing\""),
-            Path::new("."),
-            Some(dir.path()),
-        )
-        .unwrap();
+        std::fs::write(&path, source.replace("theme = \"night\"", "theme = \"day\"")).unwrap();
+        let config = Config::load(&path).unwrap();
+        assert!(config.theme_error.is_none());
+        assert_ne!(directory(&config.theme), directory(&default));
+
+        std::fs::write(&path, source.replace("theme = \"night\"", "theme = \"missing\"")).unwrap();
+        let config = Config::load(&path).unwrap();
         assert!(config.theme_error.is_some());
         assert_eq!(directory(&config.theme), directory(&default));
     }
 
     #[test]
     fn theme_must_be_a_name_not_a_table() {
-        assert!(Config::compile(table("[theme]\n\"keyword\" = { fg = \"red\" }\n"), Path::new("."), None).is_err());
+        assert!(compile(table("[theme]\n\"keyword\" = { fg = \"red\" }\n")).is_err());
     }
 
     #[test]
     fn unknown_user_keys_are_errors() {
         let user = table("[view]\nwrapp = false\n");
-        assert!(Config::compile(user, Path::new("."), None).is_err());
+        assert!(compile(user).is_err());
     }
 }

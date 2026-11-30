@@ -28,19 +28,25 @@ folder, and run `lu --home-dir` to see which one is in use.
 
 ```
 ~/.lu/
-├── config.toml   # settings
-├── themes/       # *.toml themes, picked by `theme = "name"` in config.toml
+├── config.toml   # settings, keymaps, and themes
 └── tree-sitter/  # installed grammars
 ```
 
+Define custom themes under `[themes.NAME]` in `config.toml` and select one with
+`theme = "NAME"`. To keep existing theme files in `~/.lu/themes/`, set
+`includes = ["themes"]` under `[themes]`.
+
 ### Tree-sitter
 
-All syntax highlighting comes from Tree-sitter. Install grammars with
-`lu --update-grammars all` (or a language name, or `installed`).
+Tree-sitter loads Wasm grammars. Run `lu --update-grammars NAME`, or use `all` or
+`installed` in place of the grammar name. Run `lu --update-grammars installed` to
+reinstall grammars from an older version of lu.
 
-Building a grammar needs `git` and a C compiler (`cc` by default). Set `CC`/`CXX` to use
-another one, for example `CC="zig cc" CXX="zig c++"`, which also helps on Windows. `JOBS`
-sets how many grammars build in parallel (default: the number of CPUs).
+Set `wasm` and `scm` URLs under `[grammar.NAME]` in `config.toml` to install prebuilt
+files with `curl`. If a download or validation fails, lu can build from the configured
+`git` and `rev`. This path needs Git and the Tree-sitter CLI (`tree-sitter build --wasm`).
+Node.js is needed when generating parser sources from `grammar.js`. lu builds from the
+generated sources already in the repository. `JOBS` controls parallel installs.
 
 ### LSP
 

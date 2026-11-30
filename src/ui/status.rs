@@ -79,7 +79,7 @@ pub(super) fn status_row(
                     StatusItem::IndentStyle => Entry::plain(indent_text(buffer.indentation())),
                     StatusItem::GotoPalette => Entry::plain(format!(
                         "{} Go to",
-                        app.shortcut(builtin("nav:goto_palette"), selected)?
+                        app.shortcut(const { builtin("nav:goto_palette") }, selected)?
                     )),
                     StatusItem::Lsp => lsp_entry(app)?,
                     StatusItem::Diagnostics => diagnostics_entry(app, pane)?,

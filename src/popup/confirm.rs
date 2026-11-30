@@ -1,9 +1,10 @@
 //! Yes or no dialogs for destructive actions.
 
 use super::Outcome;
+use crate::app::SaveRequest;
 use crossterm::event::{KeyCode, KeyEvent};
+use std::borrow::Cow;
 
-#[derive(Clone, Copy)]
 pub enum Confirm {
     Quit,
     CloseBuffer,
@@ -13,7 +14,7 @@ pub enum Confirm {
     ReloadAll,
     /// Reopen the buffer in the encoding the app is holding.
     ReopenEncoding,
-    Overwrite,
+    Overwrite(SaveRequest),
 }
 
 /// The key the user pressed in a confirm dialog.
@@ -28,20 +29,24 @@ pub enum Answer {
 }
 
 impl Confirm {
-    pub fn label(self) -> &'static str {
-        match self {
+    pub fn label(&self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
             Self::Quit => "Quit and discard unsaved changes?",
             Self::CloseBuffer => "Close buffer with unsaved changes?",
             Self::CloseAll => "Close all buffers and discard unsaved changes?",
             Self::Reload => "Reload buffer and discard unsaved changes?",
             Self::ReloadAll => "Reload file buffers and discard their unsaved changes?",
             Self::ReopenEncoding => "Reopen and discard unsaved changes?",
-            Self::Overwrite => "Overwrite the file on disk?",
-        }
+            Self::Overwrite(request) => {
+                let path = request.path();
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                return Cow::Owned(format!("Overwrite {}?", name.to_string_lossy()));
+            }
+        })
     }
 
     /// The action row drawn under the title.
-    pub fn actions(self) -> &'static str {
+    pub fn actions(&self) -> &'static str {
         match self {
             Self::Quit => " (⌃)S  Save all and quit    (⌃)Y/(⌃)Q  Discard    (⌃)N  Cancel",
             Self::CloseBuffer => " (⌃)S  Save and close    (⌃)Y  Discard    (⌃)N  Cancel",
@@ -52,7 +57,7 @@ impl Confirm {
 
     /// Answers by letter; Ctrl is optional (`s` and `ctrl+s` are the same). Esc cancels
     /// every popup before this is reached.
-    pub fn key(self, event: KeyEvent) -> Outcome {
+    pub fn key(&self, event: KeyEvent) -> Outcome {
         let save_offered = matches!(self, Self::Quit | Self::CloseBuffer);
         let KeyCode::Char(letter) = event.code else {
             return Outcome::None;

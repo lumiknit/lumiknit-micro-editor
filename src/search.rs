@@ -1,4 +1,5 @@
 use crate::buffer::{Buffer, Selection};
+use crate::edit::ChangeSet;
 use crate::popup::LineInput;
 use crate::textutil::line_content_end;
 use regex::{Regex, RegexBuilder};
@@ -56,7 +57,7 @@ pub struct Search {
     pub error: Option<String>,
     /// The key that marks the current match, for the hint. Set by the app from the keymap.
     pub mark_key: String,
-    /// Scopes as absolute char ranges. Edits are not mapped, so these are clamped on change.
+    /// Search scopes as absolute character ranges in the buffer.
     scopes: Vec<Range<usize>>,
     /// Text of each scope, copied when the buffer version last changed.
     snapshot: Vec<String>,
@@ -119,6 +120,25 @@ impl Search {
             .map(|scope| text.slice(scope.clone()).to_string())
             .collect();
         self.version = Some(version);
+    }
+
+    pub fn apply_change(&mut self, change: &ChangeSet, buffer: &Buffer) {
+        for scope in &mut self.scopes {
+            *scope = if *scope == (0..change.before.len_chars()) {
+                0..buffer.text().len_chars()
+            } else {
+                change.map_offset(scope.start)..change.map_offset(scope.end)
+            };
+        }
+        self.marked.retain_mut(|range| {
+            if let Some(mapped) = change.map_unchanged_range(range.clone()) {
+                *range = mapped;
+                true
+            } else {
+                false
+            }
+        });
+        self.refresh(buffer);
     }
 
     pub fn refresh(&mut self, buffer: &Buffer) {

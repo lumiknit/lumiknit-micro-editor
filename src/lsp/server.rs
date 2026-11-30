@@ -131,8 +131,9 @@ impl Server {
                     "workspace": {
                         "workspaceFolders": true,
                         "configuration": true,
+                        "applyEdit": true,
                         // Text edits only: file create, rename and delete are not applied.
-                        "workspaceEdit": { "documentChanges": true },
+                        "workspaceEdit": { "documentChanges": true, "failureHandling": "transactional" },
                         "executeCommand": { "dynamicRegistration": false }
                     },
                     "textDocument": {
@@ -185,7 +186,12 @@ impl Server {
         }
     }
 
-    pub(super) fn request(&mut self, request: Request, params: Value, origin: Origin) -> bool {
+    pub(super) fn request(
+        &mut self,
+        request: Request,
+        params: Value,
+        origin: Origin,
+    ) -> Option<u64> {
         if let Some(transport) = &self.transport {
             let id = self.next_id;
             self.next_id += 1;
@@ -193,10 +199,10 @@ impl Server {
                 json!({ "jsonrpc": "2.0", "id": id, "method": request.method(), "params": params }),
             ) {
                 self.requests.insert(id, (origin, request));
-                return true;
+                return Some(id);
             }
         }
-        false
+        None
     }
 
     pub(super) fn answer(&self, id: &Value, method: &str, params: &Value) {
@@ -221,8 +227,6 @@ impl Server {
                 Ok(json!(values))
             }
             "workspace/workspaceFolders" => Ok(json!([&self.folder])),
-            // The editor applies the edit when the message arrives. See `Lsp::poll`.
-            "workspace/applyEdit" => Ok(json!({ "applied": true })),
             // Accepted without doing anything: dynamic registration is not supported,
             // progress is not shown and message requests have no UI.
             "client/registerCapability"
@@ -231,6 +235,10 @@ impl Server {
             | "window/showMessageRequest" => Ok(Value::Null),
             _ => Err(json!({ "code": -32601, "message": "Method not supported" })),
         };
+        self.reply(id, result);
+    }
+
+    pub(super) fn reply(&self, id: &Value, result: Result<Value, Value>) {
         if let Some(transport) = &self.transport {
             transport.send(match result {
                 Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),

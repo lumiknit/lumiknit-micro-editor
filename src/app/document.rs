@@ -58,6 +58,7 @@ impl Document {
             &mut self.syntax,
             language,
             store,
+            &config.languages,
             &config.theme,
         )
     }
@@ -68,6 +69,7 @@ pub(super) fn load_syntax(
     syntax: &mut Option<Syntax>,
     rule: Option<&LanguageRule>,
     store: &Store,
+    languages: &crate::syntax::config::Languages,
     theme: &Theme,
 ) -> Result<(), String> {
     *syntax = None;
@@ -76,6 +78,9 @@ pub(super) fn load_syntax(
         && let Some(loaded) = store.load(name, rule.highlights.as_deref())?
     {
         *syntax = Some(Syntax::new(loaded, buffer.text(), buffer.version(), theme)?);
+        if let Some(syntax) = syntax {
+            syntax.enable_injections(store.clone(), languages.injection_grammars(), theme);
+        }
         if name == "markdown"
             && let Some(inline) = store.load("markdown_inline", None)?
             && let Some(syntax) = syntax

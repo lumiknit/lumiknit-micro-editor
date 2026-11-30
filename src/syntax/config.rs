@@ -69,7 +69,11 @@ pub struct QuerySource {
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct GrammarSource {
+    pub wasm: Option<String>,
+    pub scm: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub git: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub rev: String,
     pub subpath: Option<PathBuf>,
     pub symbol: Option<String>,
@@ -78,16 +82,24 @@ pub struct GrammarSource {
 }
 
 impl GrammarSource {
-    pub fn symbol(&self, name: &str) -> String {
-        self.symbol
-            .clone()
-            .unwrap_or_else(|| format!("tree_sitter_{}", name.replace('-', "_")))
+    pub fn wasm_name(&self, name: &str) -> String {
+        self.symbol.as_deref().map_or_else(
+            || name.replace('-', "_"),
+            |symbol| {
+                symbol
+                    .strip_prefix("tree_sitter_")
+                    .unwrap_or(symbol)
+                    .to_owned()
+            },
+        )
     }
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GrammarOverride {
+    wasm: Option<String>,
+    scm: Option<String>,
     git: Option<String>,
     rev: Option<String>,
     subpath: Option<PathBuf>,
@@ -173,7 +185,7 @@ impl Languages {
         base: &Path,
     ) -> Result<Self, String> {
         let catalog: Catalog =
-            serde_json::from_str(include_str!("../../runtime/helix-tree-sitter.json"))
+            serde_json::from_str(include_str!("../../runtime/tree-sitter.json"))
                 .map_err(|error| format!("Default grammar catalog: {error}"))?;
         let mut result = Self {
             helix: catalog.helix,
@@ -195,13 +207,15 @@ impl Languages {
             let git = settings
                 .git
                 .or_else(|| old.as_ref().map(|source| source.git.clone()))
-                .ok_or_else(|| format!("Grammar {name}: specify git"))?;
+                .unwrap_or_default();
             let old = old.filter(|source| source.git == git);
             let rev = settings
                 .rev
                 .or_else(|| old.as_ref().map(|source| source.rev.clone()))
-                .ok_or_else(|| format!("Grammar {name}: specify rev"))?;
+                .unwrap_or_default();
             let source = GrammarSource {
+                wasm: settings.wasm,
+                scm: settings.scm,
                 git,
                 rev,
                 subpath: settings
@@ -382,6 +396,48 @@ impl Languages {
             .get(grammar)
             .map_or(&[], Vec::as_slice)
     }
+
+    /// Maps Tree-sitter injection language names to installed grammar names. Language
+    /// identifiers and grammar names are both accepted, along with common code-fence aliases.
+    pub fn injection_grammars(&self) -> BTreeMap<String, String> {
+        let mut result = BTreeMap::new();
+        for (name, rule) in &self.rules {
+            let Some(grammar) = rule.grammar.as_deref() else {
+                continue;
+            };
+            result.insert(injection_key(name), grammar.to_owned());
+            result.insert(injection_key(grammar), grammar.to_owned());
+        }
+
+        for (alias, language) in [
+            ("js", "javascript"),
+            ("mjs", "javascript"),
+            ("cjs", "javascript"),
+            ("ts", "typescript"),
+            ("mts", "typescript"),
+            ("cts", "typescript"),
+            ("py", "python"),
+            ("py3", "python"),
+            ("sh", "bash"),
+            ("shell", "bash"),
+            ("yml", "yaml"),
+            ("rb", "ruby"),
+            ("rs", "rust"),
+            ("md", "markdown"),
+        ] {
+            if let Some(grammar) = result.get(&injection_key(language)).cloned() {
+                result.insert(injection_key(alias), grammar);
+            }
+        }
+        result
+    }
+}
+
+fn injection_key(name: &str) -> String {
+    name.chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 impl LanguageRule {
@@ -458,11 +514,27 @@ pub fn validate_name(name: &str) -> Result<(), String> {
 }
 
 fn validate_source(name: &str, source: &GrammarSource) -> Result<(), String> {
-    if source.git.is_empty() || source.rev.is_empty() {
-        return Err(format!("Grammar {name}: git and rev must be nonempty"));
+    if source.git.is_empty() != source.rev.is_empty() {
+        return Err(format!("Grammar {name}: specify both git and rev"));
+    }
+    if source.git.is_empty() && source.wasm.is_none() {
+        return Err(format!("Grammar {name}: specify wasm or git and rev"));
+    }
+    if source.scm.is_some() && source.wasm.is_none() {
+        return Err(format!("Grammar {name}: scm requires wasm"));
+    }
+    for (key, value) in [("wasm", &source.wasm), ("scm", &source.scm)] {
+        if let Some(value) = value
+            && !url::Url::parse(value).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+        {
+            return Err(format!(
+                "Grammar {name}: {key} must be an HTTP or HTTPS URL"
+            ));
+        }
     }
     if let Some(symbol) = &source.symbol
         && (symbol.is_empty()
+            || symbol == "tree_sitter_"
             || !symbol
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
@@ -480,6 +552,38 @@ mod tests {
     fn languages(user: &str) -> Result<Languages, String> {
         let user: BTreeMap<String, toml::Table> = toml::from_str(user).unwrap();
         Languages::compile(BTreeMap::new(), user, Path::new("."))
+    }
+
+    #[test]
+    fn grammar_sources_accept_prebuilt_with_or_without_a_repository() {
+        let grammars: BTreeMap<String, GrammarOverride> = toml::from_str(
+            r#"
+            [example]
+            wasm = "https://example.com/parser.wasm"
+            scm = "https://example.com/highlights.scm"
+
+            [rust]
+            wasm = "https://example.com/rust.wasm"
+            "#,
+        )
+        .unwrap();
+        let languages = Languages::compile(grammars, BTreeMap::new(), Path::new(".")).unwrap();
+        let example = &languages.grammars["example"];
+        assert!(example.git.is_empty());
+        assert_eq!(
+            example.scm.as_deref(),
+            Some("https://example.com/highlights.scm")
+        );
+        assert!(!languages.grammars["rust"].git.is_empty());
+
+        for source in [
+            "[example]\nscm = 'https://example.com/highlights.scm'",
+            "[example]\nwasm = 'file:///tmp/parser.wasm'",
+            "[example]\nwasm = 'https://example.com/parser.wasm'\ngit = 'repo'",
+        ] {
+            let grammars = toml::from_str(source).unwrap();
+            assert!(Languages::compile(grammars, BTreeMap::new(), Path::new(".")).is_err());
+        }
     }
 
     fn editing_of(languages: &Languages, path: &str) -> crate::editing::Editing {

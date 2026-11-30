@@ -36,6 +36,7 @@ mod save;
 mod worker;
 use document::Document;
 use save::PendingSave;
+pub(crate) use save::SaveRequest;
 use shell::ShellOptions;
 use mouse::{Click, MouseSelection};
 mod panes;
@@ -180,7 +181,7 @@ impl App {
     pub fn report(title: String, file_name: String, text: String) -> Result<Self, String> {
         let mut app = Self::new(Vec::new())?;
         app.documents[0].buffer = Buffer::report(title, file_name, text);
-        app.refresh_document_settings();
+        app.refresh_document_settings(0);
         Ok(app)
     }
 
@@ -364,35 +365,19 @@ impl App {
         self.reload_buffers_as(Some(index), Some(encoding))
     }
 
-    /// Saves the active buffer in `encoding`. The buffer keeps the encoding only if the save
-    /// succeeds (an overwrite confirm keeps it until the answer).
-    fn save_with_encoding(&mut self, encoding: TextEncoding) -> Result<(), String> {
-        let path = self.require_path()?;
-        let index = self.active_document();
-        let buffer = &mut self.documents[index].buffer;
-        if !buffer.can_encode(encoding) {
-            return Err(format!(
-                "Some characters cannot be saved as {}",
-                encoding.name()
-            ));
-        }
-        let previous = buffer.encoding();
-        buffer.set_encoding(encoding);
-        let result = self.save_current(path, false);
-        if result.is_err() {
-            self.documents[index].buffer.set_encoding(previous);
-        }
-        result
+    fn add_document(&mut self, buffer: Buffer) {
+        let index = self.push_document(buffer);
+        self.select_document(index);
+        self.refresh_document_settings(index);
+        self.refresh_git(index);
     }
 
-    fn add_document(&mut self, buffer: Buffer) {
+    fn push_document(&mut self, buffer: Buffer) -> usize {
         let index = self.documents.len();
         self.documents
             .push(Document::new(self.next_document_id, buffer));
         self.next_document_id += 1;
-        self.select_document(index);
-        self.refresh_document_settings();
-        self.refresh_git(index);
+        index
     }
 
     fn location(&self) -> Location {
@@ -555,17 +540,14 @@ impl App {
         };
         self.info(message);
         self.documents[index].chosen_language = language;
-        if let Err(error) = self.documents[index].configure(&self.store, &self.config) {
-            self.error(format!("Tree-sitter: {error}"));
-        } else {
-            self.hint_missing_grammar(index);
-        }
+        self.refresh_document_settings(index);
         self.attach_lsp(index);
         Ok(())
     }
 
     fn restart_lsp(&mut self) {
         self.lsp = Lsp::default();
+        self.check_lsp_save();
         for index in 0..self.documents.len() {
             self.attach_lsp(index);
         }
@@ -601,8 +583,8 @@ impl App {
                 lsp::Event::Completion(origin, positions, items) => {
                     self.receive_completion(origin, positions, items);
                 }
-                lsp::Event::Formatting(origin, positions, result) => {
-                    self.receive_formatting(origin, positions, result);
+                lsp::Event::Formatting(id, origin, positions, result) => {
+                    self.receive_formatting(id, origin, positions, result);
                 }
                 lsp::Event::Definition(kind, origin, result) if self.at_origin(&origin) => match result {
                     Err(error) => self.lsp_failed(error),
@@ -681,9 +663,10 @@ impl App {
                         self.lsp_failed(format!("command: {error}"));
                     }
                 }
-                lsp::Event::ServerEdit(encoding, result) => {
-                    if let Err(error) = result.and_then(|changes| self.apply_changes(changes, encoding))
-                    {
+                lsp::Event::ServerEdit(request, encoding, result) => {
+                    let result = result.and_then(|changes| self.apply_changes(changes, encoding));
+                    self.lsp.answer_edit(request, &result);
+                    if let Err(error) = result {
                         self.error(error);
                     }
                 }
@@ -694,7 +677,7 @@ impl App {
                 | lsp::Event::Progress => {}
             }
         }
-        changed
+        self.check_lsp_save() || changed
     }
 
     /// Shows a failed language server request. Every LSP failure uses the `LSP:` prefix.
@@ -993,6 +976,12 @@ impl App {
             if let Some(path) = &document.buffer.path {
                 self.lsp.change(path, &change, document.buffer.text());
             }
+            if index == self.active_document()
+                && !self.showing_saved(self.active_pane())
+                && let Some(search) = &mut self.search
+            {
+                search.apply_change(&change, &self.documents[index].buffer);
+            }
         }
     }
 
@@ -1046,16 +1035,15 @@ impl App {
             KeyCode::Enter => search.advance(false),
             _ => {
                 let bound = self.input_commands(event, search.input.has_selection());
-                if bound
-                    .as_deref()
-                    .is_some_and(|commands| commands.contains(&builtin("edit:select_next_occurrence")))
-                {
+                if bound.is_some_and(|commands| {
+                    commands.contains(&const { builtin("edit:select_next_occurrence") })
+                }) {
                     search.mark_current();
                     self.search = Some(search);
                     self.focus_cursor();
                     return;
                 }
-                let keyed = crate::popup::input::run_keys(&mut search.input, bound.as_deref(), &event);
+                let keyed = crate::popup::input::run_keys(&mut search.input, bound, &event);
                 // Vertical movement steps through the matches.
                 for _ in 0..keyed.rows.unsigned_abs() {
                     search.advance(keyed.rows < 0);
@@ -1101,10 +1089,10 @@ impl App {
                 break;
             };
             // Consecutive backspaces share one undo group.
-            if command.id() != "edit:backspace" {
+            if command != const { builtin("edit:backspace") } {
                 self.buffer_mut().break_group();
             }
-            if command.id().starts_with("nav:") || command.id().starts_with("edit:select") {
+            if command.clears_warnings() {
                 self.clear_warnings();
             }
             if let Err(error) = command.run(self) {
@@ -1196,47 +1184,7 @@ impl App {
         }) {
             return Err("File is already open in another buffer".into());
         }
-        self.save_current(path, false)
-    }
-
-    fn save_all(&mut self) -> Result<(), String> {
-        if let Some(index) = self
-            .documents
-            .iter()
-            .position(|document| document.buffer.dirty() && document.buffer.path.is_none())
-        {
-            self.select_document(index);
-            return Err("An unsaved buffer has no path. Use Save File As.".into());
-        }
-        for index in 0..self.documents.len() {
-            if !self.documents[index].buffer.dirty() {
-                continue;
-            }
-            // Formatting is not run here: it is asynchronous. Use file:save for format_on_save.
-            let path = self.documents[index].buffer.path.clone().expect("checked paths");
-            if let Err(error) = self.save_document(index, path, false) {
-                self.select_document(index);
-                return Err(error);
-            }
-        }
-        self.info("Saved all buffers");
-        Ok(())
-    }
-
-    fn save_all_and_quit(&mut self) -> Result<(), String> {
-        if let Some(index) = self
-            .documents
-            .iter()
-            .position(|doc| doc.buffer.dirty() && doc.buffer.path.is_none())
-        {
-            self.select_document(index);
-            self.explorer(true)?;
-            self.commands.push_front(builtin("file:save_all_quit"));
-        } else {
-            self.save_all()?;
-            self.quit = true;
-        }
-        Ok(())
+        self.save_current(path)
     }
 
     fn confirm(&mut self, confirmation: Confirm) -> Result<(), String> {
@@ -1250,7 +1198,7 @@ impl App {
                 let encoding = self.pending_encoding.take();
                 self.reload_buffers_as(Some(self.active_document()), encoding)?;
             }
-            Confirm::Overwrite => self.save_current(self.require_path()?, true)?,
+            Confirm::Overwrite(request) => self.overwrite_file(request)?,
         }
         Ok(())
     }
@@ -1284,8 +1232,10 @@ impl App {
             count => format!("Reloaded {count} buffers"),
         };
         self.info(message);
-        for (index, buffer) in reloaded {
+        for (index, mut buffer) in reloaded {
+            buffer.advance_version_from(&self.documents[index].buffer);
             let id = self.documents[index].id;
+            self.discard_pending_save(id);
             let path = buffer.path.as_ref().expect("reloaded from disk");
             self.lsp.close(path);
             let chosen_language = self.documents[index].chosen_language.clone();
@@ -1308,16 +1258,26 @@ impl App {
     }
 
     fn close_buffer(&mut self) -> Result<(), String> {
+        self.close_document(self.active_document())
+    }
+
+    fn close_document(&mut self, index: usize) -> Result<(), String> {
+        let was_active = index == self.active_document();
+        if was_active {
+            self.search = None;
+        }
         let scratch = if self.documents.len() == 1 {
             Some(Buffer::new(None).map_err(|error| error.to_string())?)
         } else {
             None
         };
-        let index = self.active_document();
-        if self.panes.comparison.is_some() {
+        if self.panes.comparison.is_some()
+            && self.panes.entries.iter().any(|pane| pane.document == index)
+        {
             self.leave_comparison();
         }
         let document = self.documents.remove(index);
+        self.discard_pending_save(document.id);
         self.recent.retain(|&id| id != document.id);
         self.modified.retain(|&id| id != document.id);
         if let Some(path) = &document.buffer.path {
@@ -1337,13 +1297,14 @@ impl App {
                     pane.document = index.min(self.documents.len() - 1);
                 }
             }
-            self.restore_selection();
+            if was_active {
+                self.restore_selection();
+            }
         }
         Ok(())
     }
 
-    fn refresh_document_settings(&mut self) {
-        let index = self.active_document();
+    fn refresh_document_settings(&mut self, index: usize) {
         if let Err(error) = self.documents[index].configure(&self.store, &self.config) {
             self.error(format!("Tree-sitter: {error}"));
         } else {
@@ -1361,11 +1322,13 @@ impl App {
         let Some((name, rule)) = document.language(&self.config.languages) else {
             return;
         };
-        if rule.grammar.is_none() || !self.grammar_hints.insert(name.to_owned()) {
+        let Some(grammar) = &rule.grammar else {
+            return;
+        };
+        if !self.grammar_hints.insert(name.to_owned()) {
             return;
         }
-        let name = name.to_owned();
-        self.info(format!("No grammar for {name}: lu --update-grammars {name}"));
+        self.info(format!("No grammar for {name}: lu --update-grammars {grammar}"));
     }
 
     pub fn autocomplete_options(&self) -> &crate::config::AutocompleteOptions {
@@ -1454,12 +1417,12 @@ mod tests {
     fn read_only_report_refuses_edits_but_still_copies() {
         let mut app =
             super::App::report("Report".into(), "guide.md".into(), "hello\n".into()).unwrap();
-        app.run([builtin("edit:select_all")]);
-        app.run([builtin("edit:delete")]);
-        app.run([builtin("edit:cut")]);
-        app.run([builtin("edit:tab")]);
+        app.run([const { builtin("edit:select_all") }]);
+        app.run([const { builtin("edit:delete") }]);
+        app.run([const { builtin("edit:cut") }]);
+        app.run([const { builtin("edit:tab") }]);
         assert_eq!(app.buffer().text().to_string(), "hello\n");
-        app.run([builtin("edit:copy")]);
+        app.run([const { builtin("edit:copy") }]);
         assert_eq!(app.clipboard.memory.as_deref(), Some("hello\n"));
     }
 }

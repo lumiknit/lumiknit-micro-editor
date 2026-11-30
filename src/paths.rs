@@ -31,11 +31,6 @@ pub fn config() -> Result<PathBuf, String> {
     Ok(home()?.join("config.toml"))
 }
 
-/// The directory of user themes, `themes/*.toml`.
-pub fn themes() -> Result<PathBuf, String> {
-    Ok(home()?.join("themes"))
-}
-
 /// The directory of installed Tree-sitter grammars.
 pub fn tree_sitter() -> Result<PathBuf, String> {
     Ok(home()?.join("tree-sitter"))

@@ -434,11 +434,21 @@ impl App {
 
     /// Applies the output of every run, one output per run in order, as one undo step.
     fn apply_shell_output(&mut self, job: &Job, stdouts: &[String]) {
-        if !self.is_current(job.ticket) || self.pane_read_only(self.active_pane()) {
+        let saving = self.saving_after_format(Formatting::Shell(job.id));
+        let index = if saving {
+            self.documents.iter().position(|doc| {
+                doc.id == job.ticket.doc && doc.buffer.version() == job.ticket.version
+            })
+        } else if self.is_current(job.ticket) && !self.pane_read_only(self.active_pane()) {
+            Some(self.active_document())
+        } else {
+            None
+        };
+        let Some(index) = index else {
             self.warning("output discarded: buffer changed");
             return;
-        }
-        let buffer = self.buffer();
+        };
+        let buffer = &self.documents[index].buffer;
         let whole = job.runs.len() == 1 && job.runs[0].range == (0..buffer.text().len_chars());
         let edits: Vec<(Range<usize>, String)> = match job.options.output {
             OutputMode::Replace if whole => super::formatter::external_edit(buffer, &stdouts[0]),
@@ -457,18 +467,25 @@ impl App {
                 .collect(),
             OutputMode::Ignore => return,
         };
-        let edits: Vec<_> = edits
-            .into_iter()
-            .filter(|(range, text)| buffer.text().slice(range.clone()) != text.as_str())
-            .collect();
+        let edits = match super::formatter::prepare_external_edits(buffer, edits) {
+            Ok(edits) => edits,
+            Err(error) => {
+                self.error(error);
+                return;
+            }
+        };
+        let notify = !saving;
         if edits.is_empty() {
-            self.info(format!("{} made no changes", job.label));
+            if notify {
+                self.info(format!("{} made no changes", job.label));
+            }
             return;
         }
-        let limit = self.config.settings.editor.undo_limit;
-        self.dismiss_completion();
-        self.edit_buffer(|buffer, _| buffer.apply_format_edits(edits, limit));
-        self.info(format!("Applied output of {}", job.label));
+        self.focus_external_edit(index);
+        self.commit_external_edits(index, edits);
+        if notify {
+            self.info(format!("Applied output of {}", job.label));
+        }
     }
 
     pub(super) fn shell_prompt(&mut self, options: ShellOptions) {
@@ -688,6 +705,61 @@ mod tests {
         );
         wait_for_job(&mut app);
         assert_eq!(app.buffer().text().to_string(), "HELLO\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn format_on_save_writes_formatted_output_without_a_success_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            "[languages.toml]\nformat_on_save = true\n\
+             formatter = { command = 'tr', args = ['a-z', 'A-Z'] }\n",
+        )
+        .unwrap();
+        let path = dir.path().join("notes.toml");
+        std::fs::write(&path, "").unwrap();
+        let config = crate::config::Config::load(&config).unwrap();
+        let mut app = App::with_config(vec![path], None, config, None).unwrap();
+        app.clear_notices();
+        let path = app.buffer().path.clone().unwrap();
+        app.paste("name = 'value'\n");
+
+        app.save_current(path.clone()).unwrap();
+        wait_for_job(&mut app);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "NAME = 'VALUE'\n");
+        assert!(app.notices().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_and_close_waits_for_its_formatter_after_switching_buffers() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            "[languages.toml]\nformat_on_save = true\n\
+             formatter = { command = 'tr', args = ['a-z', 'A-Z'] }\n",
+        )
+        .unwrap();
+        let path = dir.path().join("notes.toml");
+        let other = dir.path().join("other.txt");
+        std::fs::write(&path, "").unwrap();
+        std::fs::write(&other, "other").unwrap();
+        let config = crate::config::Config::load(&config).unwrap();
+        let mut app = App::with_config(vec![path.clone(), other], None, config, None).unwrap();
+        app.select_document(0);
+        app.paste("hello\n");
+
+        app.save_and_close().unwrap();
+        assert_eq!(app.documents.len(), 2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        app.select_document(1);
+        wait_for_job(&mut app);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "HELLO\n");
+        assert_eq!(app.documents.len(), 1);
+        assert_eq!(app.buffer().text().to_string(), "other");
     }
 
     #[cfg(unix)]

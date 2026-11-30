@@ -1,4 +1,8 @@
-use super::{App, Body, List, Popup, commands::Cmd, lsp};
+use super::{
+    App, Body, List, Popup,
+    commands::{Cmd, builtin},
+    lsp,
+};
 use crate::textutil::{is_word_char, word_range};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use lsp_types::{
@@ -159,16 +163,17 @@ impl App {
     /// Keys that act on an open completion list. Returns false when the keys should run
     /// as ordinary commands.
     pub(super) fn completion_command(&mut self, commands: &[Cmd]) -> bool {
+        const UP: Cmd = builtin("nav:up");
+        const DOWN: Cmd = builtin("nav:down");
+        const TAB: Cmd = builtin("edit:tab");
+        const UNINDENT: Cmd = builtin("edit:unindent_lines");
+        const NEWLINE: Cmd = builtin("edit:newline");
+        const ACCEPT: Cmd = builtin("edit:complete_or_accept");
         match commands {
-            [cmd] if matches!(cmd.id(), "nav:up" | "nav:down") => {
-                self.select_completion(cmd.id() == "nav:up", 1)
-            }
-            [cmd] if cmd.id() == "edit:tab" => self.select_completion(false, 1),
-            [cmd] if cmd.id() == "edit:unindent_lines" => self.select_completion(true, 1),
-            [cmd] if cmd.id() == "edit:newline" => self.finish_completion(false),
-            [cmd] if cmd.id() == "edit:complete_or_accept" && self.completing() => {
-                self.finish_completion(false)
-            }
+            [UP | UNINDENT] => self.select_completion(true, 1),
+            [DOWN | TAB] => self.select_completion(false, 1),
+            [NEWLINE] => self.finish_completion(false),
+            [ACCEPT] if self.completing() => self.finish_completion(false),
             _ => false,
         }
     }

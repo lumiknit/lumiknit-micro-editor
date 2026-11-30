@@ -259,7 +259,7 @@ pub const COMMANDS: &[Def] = &[
         run: |app| {
             app.require_writable()?;
             if let Some(path) = app.buffer().path.clone() {
-                app.save_current(path, false)
+                app.save_current(path)
             } else {
                 app.explorer(true)
             }
@@ -280,9 +280,7 @@ pub const COMMANDS: &[Def] = &[
         id: "file:overwrite",
         run: |app| {
             app.require_writable()?;
-            app.require_path()?;
-            app.popup = Some(Popup::Confirm(Confirm::Overwrite));
-            Ok(())
+            app.ask_overwrite()
         },
         ..PLAIN
     },

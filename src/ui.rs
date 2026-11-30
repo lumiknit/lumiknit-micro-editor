@@ -17,8 +17,8 @@ use crossterm::{
     terminal::{self, Clear, ClearType},
 };
 use editor::{CachedRow, EditorRows, Geometry};
-use crate::popup::render::Overlay;
-use popup::{build_popup, search_row};
+use crate::popup::render::{Overlay, search_overlay};
+use popup::build_popup;
 use screen::{Row, Style};
 use status::{StatusHits, status_row};
 use std::{
@@ -180,7 +180,6 @@ struct PaneFrame {
     blank: Rc<Row>,
     status: Row,
     status_hits: StatusHits,
-    search: Option<Row>,
     cursor: Option<(u16, u16)>,
     document_id: usize,
     scroll: Option<ScrollPosition>,
@@ -193,12 +192,13 @@ impl PaneFrame {
         app: &mut App,
         pane: usize,
         rect: Rect,
-        height: u16,
+        search_rows: usize,
         previous: Option<&Self>,
         now: Instant,
         cwd: Option<&Path>,
     ) -> Self {
-        let cursor_in = app.cursor_in();
+        let height = rect.height.saturating_sub(1);
+        let cursor_in = app.cursor_in().max(search_rows);
         let diagnostics = app.pane_diagnostics(pane);
         let mut parts = app.pane_render(pane);
         let buffer = parts.buffer;
@@ -269,17 +269,9 @@ impl PaneFrame {
                 },
                 |previous| previous.blank.clone(),
             );
-        let mut cursor = viewport
+        let cursor = viewport
             .cursor
             .map(|(x, y)| (rect.x + x as u16, rect.y + y as u16));
-        let search = parts
-            .search
-            .filter(|_| height + 1 < rect.height)
-            .map(|search| {
-                let (row, x) = search_row(search, width);
-                cursor = Some((rect.x + x, rect.y + height));
-                row
-            });
         let column = buffer.cell_column(head);
         let document_id = parts.document_id;
         let scroll = if let Some((alignment, top)) = parts.aligned {
@@ -338,7 +330,6 @@ impl PaneFrame {
             blank,
             status,
             status_hits,
-            search,
             cursor,
             document_id,
             scroll,
@@ -372,8 +363,6 @@ impl PaneFrame {
         }
         if row + 1 == usize::from(self.rect.height) {
             &self.status
-        } else if row == self.body.len() {
-            self.search.as_ref().unwrap_or(&self.blank)
         } else {
             self.body[row].as_ref().map_or_else(
                 || self.past_end.as_ref().unwrap_or_else(|| self.blank.as_ref()),
@@ -392,12 +381,16 @@ impl PaneFrame {
                     .find(|(range, _)| range.contains(&x))
                     .map(|(_, item)| *item),
             )
-        } else if y >= self.body.len() {
-            HitTarget::Search
         } else {
             HitTarget::Editor(self.viewport.position_at(x, y))
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum OverlayInput {
+    Popup,
+    Search,
 }
 
 struct Frame {
@@ -407,7 +400,7 @@ struct Frame {
     active: usize,
     cursor: Option<(u16, u16)>,
     popup_scroll_until: Option<Instant>,
-    interactive_popup: bool,
+    overlay_input: Option<OverlayInput>,
 }
 
 impl Frame {
@@ -416,13 +409,18 @@ impl Frame {
         let now = Instant::now();
         let cwd = std::env::current_dir().ok();
         let layout = ScreenLayout::new(width, height, app.split(), active);
-        let mut editor_heights = layout
-            .panes
-            .map(|rect| rect.map_or(0, |rect| rect.height.saturating_sub(1)));
-        if app.search.is_some() && editor_heights[active] > 0 {
-            editor_heights[active] -= 1;
-        }
-        app.prepare_comparison(usize::from(editor_heights[active]));
+        let active_rect = layout.panes[active].unwrap();
+        // Overlays sit above the status line in the active pane.
+        let editor = Rect {
+            height: active_rect.height.saturating_sub(1),
+            ..active_rect
+        };
+        let search = app
+            .search
+            .as_ref()
+            .and_then(|search| search_overlay(editor, app.theme(), search));
+        let search_rows = search.as_ref().map_or(0, |overlay| overlay.rows.len());
+        app.prepare_comparison(usize::from(editor.height));
         let panes = std::array::from_fn(|pane| {
             let rect = layout.panes[pane]?;
             let old = previous.and_then(|previous| previous.panes[pane].as_ref());
@@ -430,32 +428,41 @@ impl Frame {
                 app,
                 pane,
                 rect,
-                editor_heights[pane],
+                if pane == active { search_rows } else { 0 },
                 old,
                 now,
                 cwd.as_deref(),
             ))
         });
         let active_pane = panes[active].as_ref().unwrap();
-        // The active pane's editor area, where popups and notices are drawn.
-        let editor = Rect {
-            height: editor_heights[active],
-            ..active_pane.rect
-        };
-        let mut popup = app.popup.as_ref().and_then(|popup| {
-            let finder = matches!(popup, crate::app::Popup::List(list) if list.is_finder());
-            build_popup(
-                if finder {
-                    Rect { x: 0, y: 0, width, height: height.saturating_sub(1) }
-                } else {
-                    editor
-                },
-                app,
-                popup,
-                active_pane.cursor,
-            )
+        let has_search_box = search.is_some();
+        let mut popup = search.or_else(|| {
+            app.popup.as_ref().and_then(|popup| {
+                let finder = matches!(popup, crate::app::Popup::List(list) if list.is_finder());
+                build_popup(
+                    if finder {
+                        Rect {
+                            x: 0,
+                            y: 0,
+                            width,
+                            height: height.saturating_sub(1),
+                        }
+                    } else {
+                        editor
+                    },
+                    app,
+                    popup,
+                    active_pane.cursor,
+                )
+            })
         });
-        let interactive_popup = popup.is_some();
+        let overlay_input = popup.as_ref().map(|_| {
+            if has_search_box {
+                OverlayInput::Search
+            } else {
+                OverlayInput::Popup
+            }
+        });
         if popup.is_none() && app.popup.is_none() {
             let diagnostic = app.search.is_none()
                 && app.diagnostic_options().popup
@@ -478,7 +485,7 @@ impl Frame {
             }
             Some(until)
         })();
-        let cursor = if app.popup.is_some() && !app.completing() {
+        let cursor = if app.search.is_some() || (app.popup.is_some() && !app.completing()) {
             popup.as_ref().and_then(|popup| popup.cursor)
         } else {
             active_pane.cursor
@@ -490,24 +497,27 @@ impl Frame {
             active,
             cursor,
             popup_scroll_until,
-            interactive_popup,
+            overlay_input,
         }
     }
 
     fn hit_at(&self, x: u16, y: u16) -> Option<Hit> {
-        if self.interactive_popup
+        if let Some(input) = self.overlay_input
             && let Some(popup) = &self.popup
             && popup.rect.contains(x, y)
         {
             return Some(Hit {
                 pane: self.active,
-                target: HitTarget::Popup(
-                    popup
-                        .menu_width
-                        .is_none_or(|width| x - popup.rect.x < width)
-                        .then(|| popup.rows[usize::from(y - popup.rect.y)].menu_index)
-                        .flatten(),
-                ),
+                target: match input {
+                    OverlayInput::Search => HitTarget::Search,
+                    OverlayInput::Popup => HitTarget::Popup(
+                        popup
+                            .menu_width
+                            .is_none_or(|width| x - popup.rect.x < width)
+                            .then(|| popup.rows[usize::from(y - popup.rect.y)].menu_index)
+                            .flatten(),
+                    ),
+                },
             });
         }
         self.panes.iter().enumerate().find_map(|(pane, frame)| {
@@ -859,7 +869,7 @@ mod tests {
         let notice = frame.popup.as_ref().unwrap();
         assert_eq!(notice.rect.y, 0);
         assert_eq!(notice.rect.x + notice.rect.width, 80);
-        assert!(!frame.interactive_popup);
+        assert!(frame.overlay_input.is_none());
         key(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
         assert_eq!(app.buffer().text().to_string(), "text!");
     }
@@ -906,6 +916,25 @@ mod tests {
         app.paste("match");
         let searching = Frame::build(&mut app, 80, 11, Some(&initial));
         assert!(searching.panes[0].as_ref().unwrap().geometry == geometry);
+        let initial_pane = initial.panes[0].as_ref().unwrap();
+        let searching_pane = searching.panes[0].as_ref().unwrap();
+        assert_eq!(initial_pane.body.len(), searching_pane.body.len());
+        let overlay = searching.popup.as_ref().unwrap();
+        assert_eq!(overlay.rect.x + overlay.rect.width, 80);
+        assert_eq!(overlay.rect.y + overlay.rect.height, 10);
+        assert_eq!(overlay.rows.len(), 3);
+        assert!(overlay.rows[1].paint.plain_text().starts_with("│match"));
+        assert!(overlay.rows[2].paint.plain_text().contains("Esc Done"));
+        let (x, y) = overlay.cursor.unwrap();
+        assert_eq!(searching.cursor, Some((x, y)));
+        assert!(matches!(
+            searching.hit_at(x, y).unwrap().target,
+            HitTarget::Search
+        ));
+        assert!(matches!(
+            searching.hit_at(0, y).unwrap().target,
+            HitTarget::Editor(_)
+        ));
         key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.search.as_ref().unwrap().counts(), (2, 2));
         key(&mut app, KeyCode::Enter, KeyModifiers::SHIFT);

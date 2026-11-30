@@ -4,28 +4,35 @@ use super::{
     query::{InstalledQuery, PreparedQuery, QUERY, load_query, prepare_query},
     source::{checked, checkout_revision, inside, pinned_revision, visible_source},
 };
-use libloading::Library;
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
     collections::{BTreeSet, HashMap},
-    env, fs,
-    io::{self, Write},
+    fs,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::Command,
     rc::Rc,
+    sync::OnceLock,
 };
 use tempfile::TempDir;
-use tree_sitter::{LANGUAGE_VERSION, Language, MIN_COMPATIBLE_LANGUAGE_VERSION, Parser, Query};
-use tree_sitter_language::LanguageFn;
+use tree_sitter::{
+    LANGUAGE_VERSION, Language, MIN_COMPATIBLE_LANGUAGE_VERSION, Parser, Query, WasmStore, wasmtime,
+};
 
 mod parallel;
 use parallel::{jobs_from_env, run_parallel};
 
 const MANIFEST: &str = "current.toml";
+const WASM: &str = "parser.wasm";
+const MAX_WASM_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_QUERY_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct Installed {
+    #[serde(default)]
+    prebuilt: bool,
+    wasm_name: Option<String>,
     generation: String,
     source: GrammarSource,
     commit: String,
@@ -35,30 +42,32 @@ struct Installed {
     helix_revision: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct Store {
     root: PathBuf,
-    /// Grammars already loaded by this store, keyed by name and query override. Loading
-    /// dlopens the parser and compiles the query, which is too slow to repeat on every
-    /// buffer load.
-    loaded: RefCell<HashMap<(String, Option<PathBuf>), LoadedGrammar>>,
-}
-
-pub struct Grammar {
-    pub language: Language,
-    // The native parser must stay loaded until the language and its users are dropped.
-    _library: Library,
+    /// Compiled Wasm languages and queries, shared across buffers.
+    loaded: Rc<RefCell<HashMap<(String, Option<PathBuf>), LoadedGrammar>>>,
 }
 
 /// Shared handle to a loaded grammar. Cloning only bumps reference counts.
 #[derive(Clone)]
 pub struct LoadedGrammar {
     pub query: Option<Rc<Query>>,
-    pub grammar: Rc<Grammar>,
+    pub injection_query: Option<Rc<Query>>,
+    pub injection_languages: &'static [Option<&'static str>],
+    language: Rc<Language>,
+}
+
+impl LoadedGrammar {
+    pub(super) fn parser(&self) -> Result<Parser, String> {
+        parser_with_store(&self.language, wasm_store()?)
+    }
 }
 
 impl Store {
     pub fn status(&self, name: &str, source: Option<&GrammarSource>) -> &'static str {
         match self.manifest(name) {
+            Ok(Some(installed)) if installed.wasm_name.is_none() => "reinstall required",
             Ok(Some(installed)) if self.bundle(name, &installed).is_ok() => match source {
                 Some(source) if source != &installed.source => "update available",
                 _ => "installed",
@@ -70,7 +79,7 @@ impl Store {
     pub fn new() -> Result<Self, String> {
         Ok(Self {
             root: crate::paths::tree_sitter()?,
-            loaded: RefCell::default(),
+            loaded: Rc::new(RefCell::default()),
         })
     }
 
@@ -122,15 +131,34 @@ impl Store {
                                 )
                             },
                         );
+                        let origin = if installed.prebuilt {
+                            installed
+                                .source
+                                .wasm
+                                .as_deref()
+                                .map_or_else(String::new, visible_source)
+                        } else {
+                            format!(
+                                "{}@{}",
+                                visible_source(&installed.source.git),
+                                installed.commit
+                            )
+                        };
                         format!(
-                            "{name}\t{status}\t{}@{}\tABI {}\tquery {query}",
-                            installed.source.git, installed.commit, installed.abi
+                            "{name}\t{status}\t{origin}\tABI {}\tquery {query}",
+                            installed.abi
                         )
                     }
                     Err(error) => format!("{name}\tbroken\t{error}"),
                 },
                 Ok(None) => match configured {
-                    Some(source) => format!("{name}\tnot installed\t{}@{}", source.git, source.rev),
+                    Some(source) => {
+                        let origin = source.wasm.as_deref().map_or_else(
+                            || format!("{}@{}", visible_source(&source.git), source.rev),
+                            visible_source,
+                        );
+                        format!("{name}\tnot installed\t{origin}")
+                    }
                     None => continue,
                 },
                 Err(error) => format!("{name}\tbroken\t{error}"),
@@ -162,12 +190,6 @@ impl Store {
         let jobs = jobs_from_env()?;
         let total = grammars.len();
         let helix = HelixQueries::new(languages);
-        // Fetch the shared Helix checkout once, before the workers start. After this, the
-        // workers only read from it.
-        if grammars.iter().any(|(name, _)| helix.has_queries(name)) {
-            // A failed fetch is cached and reported by each grammar that needs the queries.
-            let _ = helix.prefetch("Tree-sitter");
-        }
         let root = self.root.as_path();
         let helix = &helix;
         let outcomes = run_parallel(grammars, jobs, |index, (name, source)| {
@@ -177,7 +199,7 @@ impl Store {
             // only touches this grammar's directory.
             let store = Store {
                 root: root.to_path_buf(),
-                loaded: RefCell::default(),
+                loaded: Rc::new(RefCell::default()),
             };
             let result = store.install(name, source, helix, &progress);
             match &result {
@@ -240,7 +262,7 @@ impl Store {
         Ok(Some(loaded))
     }
 
-    /// Like `load`, but reads the manifest, library and query from disk again and does not
+    /// Like `load`, but reads the manifest, Wasm module and query from disk again and does not
     /// cache the result. Used while installing, when the bundle may change.
     fn load_fresh(
         &self,
@@ -250,8 +272,11 @@ impl Store {
         let Some(installed) = self.manifest(name)? else {
             return Ok(None);
         };
+        let Some(wasm_name) = installed.wasm_name.as_deref() else {
+            return Ok(None);
+        };
         let dir = self.bundle(name, &installed)?;
-        let grammar = load_library(&library_path(&dir), &installed.source.symbol(name))?;
+        let language = load_wasm(&dir.join(WASM), wasm_name)?;
         let query_path = query_override
             .map(Path::to_path_buf)
             .or_else(|| installed.query.as_ref().map(|_| dir.join(QUERY)));
@@ -262,23 +287,32 @@ impl Store {
             _ => None,
         };
         let use_bundled = query_override.is_none()
+            && (!installed.prebuilt || installed.query.is_none())
             && installed.source.query.is_none()
             && installed.source.highlights.is_none()
             && installed.helix_revision.is_none();
         let query = if use_bundled
             && let Some(body) = bundled
-            && let Ok(query) = Query::new(&grammar.language, body)
+            && let Ok(query) = Query::new(&language, body)
         {
             Some(query)
         } else {
             query_path
                 .as_deref()
-                .map(|path| load_query(&grammar.language, path))
+                .map(|path| load_query(&language, path))
                 .transpose()?
         };
+        let (injection_query, injection_languages) =
+            if let Some((body, languages)) = builtin_injections(name) {
+                (Query::new(&language, body).ok().map(Rc::new), languages)
+            } else {
+                (None, &[][..])
+            };
         Ok(Some(LoadedGrammar {
             query: query.map(Rc::new),
-            grammar: Rc::new(grammar),
+            injection_query,
+            injection_languages,
+            language: Rc::new(language),
         }))
     }
 
@@ -290,8 +324,16 @@ impl Store {
         progress: &str,
     ) -> Result<(bool, Installed), String> {
         validate_name(name)?;
+        if let Some(wasm) = &source.wasm {
+            match self.install_prebuilt(name, source, wasm, progress) {
+                Ok(installed) => return Ok((true, installed)),
+                Err(error) if source.git.is_empty() => return Err(error),
+                Err(error) => eprintln!("{progress}: {error}. Trying the Git repository"),
+            }
+        }
         let explicit_query = source.query.is_some() || source.highlights.is_some();
         if let Ok(Some(installed)) = self.manifest(name)
+            && !installed.prebuilt
             && source == &installed.source
             && pinned_revision(
                 &source.rev,
@@ -308,7 +350,7 @@ impl Store {
             if explicit_query || installed.helix_revision.as_deref() == Some(helix.revision()) {
                 return Ok((false, installed));
             }
-            return self.refresh_query(name, installed, &loaded.grammar.language, helix, progress);
+            return self.refresh_query(name, installed, &loaded.language, helix, progress);
         }
 
         let work = tempfile::tempdir().map_err(|error| error.to_string())?;
@@ -325,12 +367,11 @@ impl Store {
             None => checkout.clone(),
         };
         let stage = self.stage(name)?;
-        let library = library_path(stage.path());
-        eprintln!("{progress}: Building parser{}", env::consts::DLL_SUFFIX);
-        compile_parser(&parser_root, work.path(), &library)?;
-        eprintln!("{progress}: Validating parser");
-        let grammar = load_library(&library, &source.symbol(name))?;
-        let abi = grammar.language.abi_version();
+        let wasm_path = stage.path().join(WASM);
+        eprintln!("{progress}: Building {WASM}");
+        let wasm_name = compile_parser(&parser_root, work.path(), &wasm_path)?;
+        let language = load_wasm(&wasm_path, &wasm_name)?;
+        let abi = language.abi_version();
         if let Some(query) = &source.query {
             eprintln!(
                 "{progress}: Fetching highlights from {} @ {}",
@@ -344,13 +385,13 @@ impl Store {
         let (preferred, helix_revision) = if explicit_query {
             (None, None)
         } else {
-            helix_fallback(helix, name, &grammar.language, progress)
+            helix_fallback(helix, name, &language, progress)
         };
         let original = || {
             prepare_query(work.path(), &checkout, &parser_root, name, source, &commit).and_then(
                 |query| {
                     if let Some(query) = &query {
-                        Query::new(&grammar.language, &query.body)
+                        Query::new(&language, &query.body)
                             .map_err(|error| format!("{}: {error}", query.metadata.file_list()))?;
                     }
                     Ok(query)
@@ -368,10 +409,10 @@ impl Store {
                 }
             },
         };
-        drop(grammar);
-
         let query = write_query(stage.path(), query, progress)?;
         let installed = Installed {
+            prebuilt: false,
+            wasm_name: Some(wasm_name),
             generation: String::new(),
             source: source.clone(),
             commit,
@@ -381,6 +422,47 @@ impl Store {
             helix_revision,
         };
         Ok((true, self.publish(name, installed, Some(stage))?))
+    }
+
+    fn install_prebuilt(
+        &self,
+        name: &str,
+        source: &GrammarSource,
+        wasm: &str,
+        progress: &str,
+    ) -> Result<Installed, String> {
+        let stage = self.stage(name)?;
+        let wasm_path = stage.path().join(WASM);
+        eprintln!("{progress}: Downloading {}", visible_source(wasm));
+        download(wasm, &wasm_path, MAX_WASM_BYTES)?;
+        let wasm_name = source.wasm_name(name);
+        let language = load_wasm(&wasm_path, &wasm_name)?;
+        let query = if let Some(scm) = &source.scm {
+            eprintln!("{progress}: Downloading {}", visible_source(scm));
+            let query_path = stage.path().join(QUERY);
+            download(scm, &query_path, MAX_QUERY_BYTES)?;
+            load_query(&language, &query_path)?;
+            Some(InstalledQuery {
+                git: visible_source(scm),
+                commit: "prebuilt".into(),
+                source_object: None,
+                files: vec![PathBuf::from(QUERY)],
+            })
+        } else {
+            None
+        };
+        let installed = Installed {
+            prebuilt: true,
+            wasm_name: Some(wasm_name),
+            generation: String::new(),
+            source: source.clone(),
+            commit: "prebuilt".into(),
+            source_object: None,
+            abi: language.abi_version(),
+            query,
+            helix_revision: None,
+        };
+        self.publish(name, installed, Some(stage))
     }
 
     fn refresh_query(
@@ -401,9 +483,9 @@ impl Store {
             return Ok((false, installed));
         };
 
-        let original = library_path(&self.bundle(name, &installed)?);
+        let original = self.bundle(name, &installed)?.join(WASM);
         let stage = self.stage(name)?;
-        let staged = library_path(stage.path());
+        let staged = stage.path().join(WASM);
         fs::hard_link(&original, &staged)
             .or_else(|_| fs::copy(&original, &staged).map(|_| ()))
             .map_err(|error| error.to_string())?;
@@ -481,8 +563,12 @@ impl Store {
             return Err(format!("Incompatible parser ABI {}", installed.abi));
         }
         let path = self.root.join(name).join(&installed.generation);
-        if !library_path(&path).is_file()
-            || (installed.query.is_some() && !path.join(QUERY).is_file())
+        if installed.wasm_name.is_none() {
+            return Err(format!(
+                "Reinstall {name} as Wasm with lu --update-grammars {name}"
+            ));
+        }
+        if !path.join(WASM).is_file() || (installed.query.is_some() && !path.join(QUERY).is_file())
         {
             return Err(format!(
                 "Incomplete Tree-sitter installation at {}",
@@ -493,103 +579,150 @@ impl Store {
     }
 }
 
-fn library_path(path: &Path) -> PathBuf {
-    path.join(format!("parser{}", env::consts::DLL_SUFFIX))
+fn builtin_injections(name: &str) -> Option<(&'static str, &'static [Option<&'static str>])> {
+    match name {
+        "markdown" => Some((
+            include_str!("../../runtime/queries/markdown-injections.scm"),
+            &[None],
+        )),
+        "html" => Some((
+            include_str!("../../runtime/queries/html-injections.scm"),
+            &[Some("javascript"), Some("css")],
+        )),
+        _ => None,
+    }
 }
 
-fn load_library(path: &Path, symbol: &str) -> Result<Grammar, String> {
-    // Only managed artifacts are loaded. The grammar ABI and query are checked before publishing.
-    let library =
-        unsafe { Library::new(path) }.map_err(|error| format!("{}: {error}", path.display()))?;
-    // Tree-sitter's generated entry point returns a pointer to a TSLanguage.
-    let constructor =
-        unsafe { library.get::<unsafe extern "C" fn() -> *const ()>(symbol.as_bytes()) }
-            .map_err(|error| format!("{}: {symbol}: {error}", path.display()))?;
-    let grammar = Grammar {
-        language: Language::new(unsafe { LanguageFn::from_raw(*constructor) }),
-        _library: library,
-    };
-    Parser::new()
-        .set_language(&grammar.language)
+fn wasm_store() -> Result<WasmStore, String> {
+    static ENGINE: OnceLock<Result<wasmtime::Engine, String>> = OnceLock::new();
+    let engine = ENGINE
+        .get_or_init(|| {
+            wasmtime::Engine::new(&wasmtime::Config::new()).map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+    WasmStore::new(engine).map_err(|error| error.to_string())
+}
+
+fn parser_with_store(language: &Language, store: WasmStore) -> Result<Parser, String> {
+    let mut parser = Parser::new();
+    parser
+        .set_wasm_store(store)
         .map_err(|error| error.to_string())?;
-    Ok(grammar)
+    parser
+        .set_language(language)
+        .map_err(|error| error.to_string())?;
+    Ok(parser)
 }
 
-fn compile_parser(root: &Path, work: &Path, library: &Path) -> Result<(), String> {
-    let src = root.join("src");
-    let mut files = vec![src.join("parser.c")];
-    if !files[0].is_file() {
-        return Err(format!(
-            "{} is missing; the source must include a generated parser",
-            files[0].display()
-        ));
-    }
-    files.extend(
-        ["scanner.c", "scanner.cc", "scanner.cpp", "scanner.cxx"]
-            .into_iter()
-            .map(|name| src.join(name))
-            .find(|path| path.is_file()),
-    );
-    let cc = toolchain("CC", "cc")?;
-    let cxx = toolchain("CXX", "c++")?;
-    let mut objects = Vec::new();
-    let mut cpp = false;
-    for (index, file) in files.iter().enumerate() {
-        let object = work.join(format!("parser-{index}.o"));
-        let c = file.extension().is_some_and(|extension| extension == "c");
-        cpp |= !c;
-        let compiler = if c { &cc } else { &cxx };
-        checked(
-            tool(compiler)
-                .args(["-O2", "-fPIC", "-c", "-I"])
-                .arg(&src)
-                .arg(file)
-                .arg("-o")
-                .arg(&object),
-        )?;
-        objects.push(object);
-    }
-    let linker = if cpp { &cxx } else { &cc };
-    let shared = if cfg!(target_os = "macos") {
-        "-dynamiclib"
+fn load_wasm(path: &Path, name: &str) -> Result<Language, String> {
+    let load = || {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return Err(format!("Invalid Wasm parser name: {name}"));
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .and_then(|file| file.take(MAX_WASM_BYTES + 1).read_to_end(&mut bytes))
+            .map_err(|error| error.to_string())?;
+        if bytes.len() as u64 > MAX_WASM_BYTES {
+            return Err("Wasm parser exceeds the size limit".into());
+        }
+        let mut store = wasm_store()?;
+        let language = store
+            .load_language(name, &bytes)
+            .map_err(|error| error.to_string())?;
+        parser_with_store(&language, store)?;
+        Ok(language)
+    };
+    load().map_err(|error| format!("{}: {error}", path.display()))
+}
+
+fn download(url: &str, path: &Path, max_bytes: u64) -> Result<(), String> {
+    let redirect_protocols = if url
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        "=https"
     } else {
-        "-shared"
+        "=http,https"
     };
     checked(
-        tool(linker)
-            .arg(shared)
-            .args(objects)
-            .arg("-o")
-            .arg(library),
-    )?;
+        Command::new("curl")
+            .args([
+                "--disable",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--location",
+                "--globoff",
+            ])
+            .args([
+                "--proto",
+                "=http,https",
+                "--proto-redir",
+                redirect_protocols,
+            ])
+            .args([
+                "--max-redirs",
+                "5",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                "90",
+            ])
+            .args(["--max-filesize", &max_bytes.to_string()])
+            .arg("--output")
+            .arg(path)
+            .arg("--")
+            .arg(url),
+    )
+    .map_err(|error| {
+        format!(
+            "{}: {}",
+            visible_source(url),
+            error.replace(url, &visible_source(url))
+        )
+    })?;
+    let size = fs::metadata(path).map_err(|error| error.to_string())?.len();
+    if size > max_bytes {
+        return Err(format!(
+            "{} exceeds the download size limit",
+            visible_source(url)
+        ));
+    }
     Ok(())
 }
 
-/// Reads a compiler override such as `CC="zig cc"`. The value is split on whitespace, and
-/// shell quoting is not supported.
-fn toolchain(var: &str, default: &str) -> Result<Vec<String>, String> {
-    match env::var(var) {
-        Ok(value) => Ok(split_toolchain(&value, default)),
-        Err(env::VarError::NotPresent) => Ok(split_toolchain("", default)),
-        Err(error) => Err(format!("{var}: {error}")),
+fn compile_parser(root: &Path, work: &Path, output: &Path) -> Result<String, String> {
+    let grammar_path = inside(root, Path::new("src/grammar.json"))?;
+    let grammar = fs::read_to_string(&grammar_path).map_err(|error| error.to_string())?;
+    let grammar: serde_json::Value =
+        serde_json::from_str(&grammar).map_err(|error| error.to_string())?;
+    let name = grammar["name"]
+        .as_str()
+        .ok_or("Generated src/grammar.json is missing a name")?;
+    // The CLI can fall back to executing grammar.js if it cannot read the generated JSON.
+    // Hide that entry in this temporary checkout so only generated source is built.
+    match fs::rename(root.join("grammar.js"), work.join("unused-grammar.js")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("grammar.js: {error}")),
     }
-}
-
-/// Splits a toolchain command into program and leading arguments. Blank input uses `default`.
-fn split_toolchain(value: &str, default: &str) -> Vec<String> {
-    let words: Vec<String> = value.split_whitespace().map(str::to_owned).collect();
-    if words.is_empty() {
-        vec![default.to_owned()]
-    } else {
-        words
-    }
-}
-
-/// Builds a command from a toolchain vector produced by `toolchain`.
-fn tool(words: &[String]) -> Command {
-    let mut command = Command::new(&words[0]);
-    command.args(&words[1..]);
-    command
+    let parent = output.parent().ok_or("Missing Wasm build directory")?;
+    let output = fs::canonicalize(parent)
+        .map_err(|error| error.to_string())?
+        .join(WASM);
+    checked(
+        Command::new("tree-sitter")
+            .args(["build", "--wasm", "--output"])
+            .arg(output)
+            .arg(fs::canonicalize(root).map_err(|error| error.to_string())?),
+    )?;
+    Ok(name.to_owned())
 }
 
 fn helix_fallback(
@@ -627,14 +760,26 @@ fn write_query(
 
 #[cfg(test)]
 mod tests {
-    use super::split_toolchain;
+    use super::*;
 
     #[test]
-    fn splits_compiler_overrides_on_whitespace() {
-        assert_eq!(split_toolchain("zig cc", "cc"), ["zig", "cc"]);
-        assert_eq!(split_toolchain("  ccache   clang ", "cc"), ["ccache", "clang"]);
-        assert_eq!(split_toolchain("gcc", "cc"), ["gcc"]);
-        assert_eq!(split_toolchain("", "c++"), ["c++"]);
-        assert_eq!(split_toolchain("   ", "c++"), ["c++"]);
+    fn legacy_installations_are_skipped_even_when_the_bundle_exists() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store {
+            root: root.path().to_owned(),
+            loaded: Rc::new(RefCell::default()),
+        };
+        let grammar = root.path().join("test");
+        fs::create_dir_all(grammar.join("gen-old")).unwrap();
+        fs::write(grammar.join("gen-old").join(WASM), "invalid parser").unwrap();
+        fs::write(
+            grammar.join(MANIFEST),
+            "generation = 'gen-old'\ncommit = 'commit'\nabi = 15\n\
+             [source]\ngit = 'repo'\nrev = 'commit'\n",
+        )
+        .unwrap();
+
+        assert!(store.load("test", None).unwrap().is_none());
+        assert_eq!(store.status("test", None), "reinstall required");
     }
 }

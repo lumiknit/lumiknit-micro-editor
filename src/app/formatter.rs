@@ -5,7 +5,10 @@ use super::{
 };
 use crate::{buffer::Buffer, edit::validate_sorted, lsp};
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+};
 
 /// A formatter preset from `runtime/formatters.toml`. It runs through the shell
 /// command path: the buffer is stdin, stdout replaces the buffer, and a non-zero exit
@@ -51,7 +54,10 @@ impl FormatterConfig {
 impl App {
     /// `edit:format`: starts formatting the active document.
     pub(super) fn format_document(&mut self) -> Result<(), String> {
-        self.start_format().map(|_| ())
+        if matches!(self.start_format()?, Formatting::Lsp(_)) {
+            self.info("Formatting with the language server…");
+        }
+        Ok(())
     }
 
     /// Starts formatting the active document. The result says what reports back when it
@@ -90,75 +96,101 @@ impl App {
             }
         }
         let indent = self.buffer().indentation();
-        self.lsp
+        let id = self
+            .lsp
             .formatting(&path, indent.width, !indent.tabs)
             .map_err(|error| {
                 unavailable.map_or_else(|| error.clone(), |missing| format!("{missing}. {error}"))
             })?;
-        self.info("Formatting with the language server…");
-        Ok(Formatting::Lsp)
+        Ok(Formatting::Lsp(id))
     }
 
     pub(super) fn receive_formatting(
         &mut self,
+        id: lsp::RequestId,
         origin: lsp::Origin,
         positions: lsp::Positions,
         result: Result<Vec<lsp_types::TextEdit>, String>,
     ) {
-        // A reply for a buffer that moved on, or that is shown saved, is not applied.
-        if self.buffer().path.as_ref() == Some(&origin.path)
-            && !self.showing_saved(self.active_pane())
+        let formatting = Formatting::Lsp(id);
+        let saving = self.saving_after_format(formatting);
+        if let Some(index) = self.document_index(&origin.path)
+            && (saving
+                || (index == self.active_document() && !self.pane_read_only(self.active_pane())))
+            && (index != self.active_document() || !self.candidate_previewed())
+            && self.lsp.document_version(&origin.path) == Some(origin.version)
         {
-            match result {
-                Ok(edits) => self.apply_format(|buffer| {
-                    let text = buffer.text();
-                    let offset = |position| {
-                        positions
-                            .offset(text, position)
-                            .filter(|&offset| positions.position(text, offset) == position)
-                            .ok_or("Formatter returned an invalid position")
-                    };
-                    edits
-                        .into_iter()
-                        .map(|edit| {
-                            Ok((
-                                offset(edit.range.start)?..offset(edit.range.end)?,
-                                buffer.normalize_newlines(&edit.new_text),
-                            ))
-                        })
-                        .collect()
-                }),
+            match result.and_then(|edits| {
+                prepare_lsp_edits(&self.documents[index].buffer, positions, edits)
+                    .map_err(str::to_owned)
+            }) {
+                Ok(edits) => {
+                    let edits_were_empty = edits.is_empty();
+                    if !edits_were_empty {
+                        self.focus_external_edit(index);
+                        self.commit_external_edits(index, edits);
+                    }
+                    if !saving {
+                        self.info(if edits_were_empty {
+                            "Already formatted"
+                        } else {
+                            "Formatted document"
+                        });
+                    }
+                }
                 Err(error) => self.error(error),
             }
         }
-        self.settle_save(Formatting::Lsp, false);
+        self.settle_save(formatting, false);
     }
 
-    pub(super) fn apply_format(
-        &mut self,
-        edits: impl FnOnce(&Buffer) -> Result<Vec<(std::ops::Range<usize>, String)>, &'static str>,
-    ) {
-        let mut edits = match edits(self.buffer()) {
-            Ok(edits) => edits,
-            Err(error) => {
-                self.error(error);
-                return;
-            }
-        };
-        if validate_sorted(&mut edits).is_err() {
-            self.error("Formatter returned overlapping or reversed edits");
-            return;
+    pub(super) fn focus_external_edit(&mut self, index: usize) {
+        if index == self.active_document() && !self.pane_read_only(self.active_pane()) {
+            self.focus_cursor();
         }
-        edits.retain(|(range, text)| self.buffer().text().slice(range.clone()) != text.as_str());
-        if edits.is_empty() {
-            self.info("Already formatted");
-            return;
+    }
+
+    pub(super) fn commit_external_edits(
+        &mut self,
+        index: usize,
+        edits: Vec<(Range<usize>, String)>,
+    ) {
+        if index == self.active_document() {
+            self.dismiss_completion();
         }
         let limit = self.config.settings.editor.undo_limit;
-        self.dismiss_completion();
-        self.edit_buffer(|buffer, _| buffer.apply_format_edits(edits, limit));
-        self.info("Formatted document");
+        self.edit_document(index, |buffer, _| buffer.apply_format_edits(edits, limit));
     }
+}
+
+pub(super) fn prepare_lsp_edits(
+    buffer: &Buffer,
+    positions: lsp::Positions,
+    edits: Vec<lsp_types::TextEdit>,
+) -> Result<Vec<(Range<usize>, String)>, &'static str> {
+    let edits = edits
+        .into_iter()
+        .map(|edit| {
+            let range = positions
+                .edit_range(buffer.text(), edit.range)
+                .ok_or("An edit has an invalid text range")?;
+            Ok((range, buffer.normalize_newlines(&edit.new_text)))
+        })
+        .collect::<Result<_, &'static str>>()?;
+    prepare_external_edits(buffer, edits)
+}
+
+pub(super) fn prepare_external_edits(
+    buffer: &Buffer,
+    mut edits: Vec<(Range<usize>, String)>,
+) -> Result<Vec<(Range<usize>, String)>, &'static str> {
+    validate_sorted(&mut edits)?;
+    let text = buffer.text();
+    if edits.iter().any(|(range, _)| range.end > text.len_chars()) {
+        return Err("An edit is outside the buffer");
+    }
+    edits.retain(|(range, replacement)| text.slice(range.clone()) != replacement.as_str());
+    Ok(edits)
 }
 
 /// Line-level diff from `buffer` to `output`, as char-range edits.

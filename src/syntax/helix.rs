@@ -41,20 +41,6 @@ impl HelixQueries {
         &self.rev
     }
 
-    /// Whether Helix has any highlight query for this grammar.
-    pub fn has_queries(&self, name: &str) -> bool {
-        self.names.get(name).is_some_and(|names| !names.is_empty())
-    }
-
-    /// Fetches the Helix checkout now, so that concurrent `prepare` calls only read from it.
-    pub fn prefetch(&self, progress: &str) -> Result<(), String> {
-        self.checkout
-            .get_or_init(|| self.fetch(progress))
-            .as_ref()
-            .map(|_| ())
-            .map_err(Clone::clone)
-    }
-
     pub fn prepare(
         &self,
         name: &str,

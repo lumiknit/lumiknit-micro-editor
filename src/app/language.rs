@@ -2,13 +2,13 @@
 //! and the reference picker. The requests are sent from `commands::lsp`, and the results
 //! arrive in `App::poll_lsp`.
 
-use super::{App, Item, Preview};
-use crate::edit::validate_sorted;
+use super::{App, Item, Preview, formatter::prepare_lsp_edits};
+use crate::buffer::Buffer;
 use crate::lsp::{self, Encoding, Positions, WorkspaceChanges};
 use lsp_types::{CodeAction, CodeActionOrCommand, Command};
 use ropey::Rope;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -27,7 +27,7 @@ impl App {
         Ok(())
     }
 
-    fn document_index(&self, path: &Path) -> Option<usize> {
+    pub(super) fn document_index(&self, path: &Path) -> Option<usize> {
         self.documents
             .iter()
             .position(|document| document.buffer.path.as_deref() == Some(path))
@@ -41,84 +41,74 @@ impl App {
         }
     }
 
-    /// Applies the text edits of a `WorkspaceEdit`. Every file is checked before any buffer
-    /// changes, so a stale or overlapping edit changes nothing. Files that are not open are
-    /// opened and left unsaved. Each file is one undo step. The active buffer stays active.
+    /// Prepares every edit against the buffer that will receive it, then applies the batch.
     pub(super) fn apply_changes(
         &mut self,
         changes: WorkspaceChanges,
         encoding: Encoding,
     ) -> Result<(), String> {
+        if !changes.skipped.is_empty() {
+            return Err(format!(
+                "Unsupported workspace operations: {}",
+                changes.skipped.join(", ")
+            ));
+        }
+        let mut seen = HashSet::new();
         let mut plans = Vec::new();
-        for file in &changes.files {
-            let name = file.path.display();
-            if let (Some(version), Some(current)) =
-                (file.version, self.lsp.document_version(&file.path))
-                && version != current
-            {
+        for file in changes.files {
+            let path = super::resolve_path(&file.path)?;
+            let name = path.display();
+            if !seen.insert(path.clone()) {
+                return Err(format!("{name}: more than one edit group for the file"));
+            }
+            if file.version.is_some() && file.version != self.lsp.document_version(&path) {
                 return Err(format!("{name} changed after the server computed the edit"));
             }
-            let text = self
-                .document_text(&file.path)
-                .ok_or_else(|| format!("Cannot read {name}"))?;
-            let positions = Positions::of(encoding, &text);
-            let mut edits = Vec::with_capacity(file.edits.len());
-            for edit in &file.edits {
-                let outside = || format!("{name}: an edit is outside the file");
-                let start = positions
-                    .offset(&text, edit.range.start)
-                    .ok_or_else(outside)?;
-                let end = positions
-                    .offset(&text, edit.range.end)
-                    .ok_or_else(outside)?
-                    .max(start);
-                edits.push((start..end, edit.new_text.clone()));
+            let index = self.document_index(&path);
+            if index == Some(self.active_document()) && self.candidate_previewed() {
+                return Err(format!(
+                    "{name}: finish the completion preview before applying edits"
+                ));
             }
-            validate_sorted(&mut edits).map_err(|_| format!("{name}: edits overlap"))?;
+            let new_buffer = match index {
+                Some(_) => None,
+                None => Some(
+                    Buffer::reload(&path, encoding_rs::UTF_8)
+                        .map_err(|error| super::read_error(&path, &error))?,
+                ),
+            };
+            let buffer = match index {
+                Some(index) => &self.documents[index].buffer,
+                None => new_buffer.as_ref().expect("prepared unopened buffer"),
+            };
+            let positions = Positions::of(encoding, buffer.text());
+            let edits = prepare_lsp_edits(buffer, positions, file.edits)
+                .map_err(|error| format!("{name}: {error}"))?;
             if !edits.is_empty() {
-                plans.push((file.path.clone(), edits));
+                plans.push((index, new_buffer, edits));
             }
         }
 
-        let previous = self
-            .documents
-            .get(self.active_document())
-            .and_then(|document| document.buffer.path.clone());
-        let limit = self.config.settings.editor.undo_limit;
-        let (mut files, mut total) = (0, 0);
-        for (path, edits) in plans {
-            let index = match self.document_index(&path) {
-                Some(index) => index,
-                None => {
-                    self.open(&path)?;
-                    self.document_index(&path)
-                        .ok_or_else(|| format!("Cannot open {}", path.display()))?
-                }
-            };
-            files += 1;
-            total += edits.len();
-            self.edit_document(index, |buffer, _| {
-                let edits = edits
-                    .into_iter()
-                    .map(|(range, text)| (range, buffer.normalize_newlines(&text)))
-                    .collect();
-                buffer.apply_format_edits(edits, limit)
+        let files = plans.len();
+        let mut total = 0;
+        for (index, new_buffer, edits) in plans {
+            let added = index.is_none();
+            let index = index.unwrap_or_else(|| {
+                self.push_document(new_buffer.expect("prepared unopened buffer"))
             });
-        }
-        if let Some(index) = previous.and_then(|path| self.document_index(&path)) {
-            self.select_document(index);
+            total += edits.len();
+            self.commit_external_edits(index, edits);
+            if added {
+                self.refresh_document_settings(index);
+                self.refresh_git(index);
+                self.attach_lsp(index);
+            }
         }
         self.info(if files == 0 {
             "No text changes".into()
         } else {
             format!("Applied {total} edits in {files} files")
         });
-        if !changes.skipped.is_empty() {
-            self.warning(format!(
-                "Skipped file operations: {}",
-                changes.skipped.join(", ")
-            ));
-        }
         Ok(())
     }
 
@@ -247,5 +237,51 @@ impl App {
         self.lsp.execute_command(&path, command)?;
         self.info(format!("Running {}…", command.title));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lsp_types::{Position, Range, TextEdit};
+
+    fn replace_first(path: PathBuf, end: u32) -> lsp::FileEdits {
+        lsp::FileEdits {
+            path,
+            version: None,
+            edits: vec![TextEdit {
+                range: Range::new(Position::new(0, 0), Position::new(0, end)),
+                new_text: "X\n".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn workspace_edits_validate_every_buffer_before_applying_and_keep_the_active_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
+        std::fs::write(&first, "a\n").unwrap();
+        std::fs::write(&second, "😀\r\n").unwrap();
+        let mut app = App::for_tests(vec![first.clone()]);
+        let changes = |end| WorkspaceChanges {
+            files: vec![
+                replace_first(first.clone(), 1),
+                replace_first(second.clone(), end),
+            ],
+            ..WorkspaceChanges::default()
+        };
+
+        assert!(app.apply_changes(changes(1), Encoding::Utf16).is_err());
+        assert_eq!(app.documents.len(), 1);
+        assert_eq!(app.buffer().text().to_string(), "a\n");
+        assert!(!app.buffer().dirty());
+
+        app.apply_changes(changes(2), Encoding::Utf16).unwrap();
+        assert_eq!(app.documents.len(), 2);
+        assert_eq!(app.active_document(), 0);
+        assert_eq!(app.buffer().text().to_string(), "X\n\n");
+        assert_eq!(app.documents[1].buffer.text().to_string(), "X\r\n\r\n");
+        assert_eq!(std::fs::read_to_string(second).unwrap(), "😀\r\n");
     }
 }

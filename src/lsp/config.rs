@@ -56,7 +56,7 @@ struct Language {
 }
 
 pub fn defaults() -> Result<BTreeMap<String, ServerConfig>, String> {
-    let catalog: Catalog = serde_json::from_str(include_str!("../../runtime/helix-lsp.json"))
+    let catalog: Catalog = serde_json::from_str(include_str!("../../runtime/lsp.json"))
         .map_err(|error| format!("Default LSP catalog: {error}"))?;
     let servers: BTreeMap<_, _> = catalog
         .servers
