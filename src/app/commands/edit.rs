@@ -3,7 +3,8 @@
 use super::{Def, PLAIN};
 use crate::{
     app::{App, Doc, Item, Popup, objects::CharInput},
-    buffer::{Direction, Selection},
+    buffer::{Buffer, Direction, Selection},
+    edit::ChangeSet,
     editing::Indentation,
     popup::{
         Anchor, Dismiss,
@@ -52,9 +53,18 @@ fn set_indent_style(app: &mut App, indent: Indentation) -> Result<(), String> {
 /// `edit:reindent` picks: rewrites every line's leading whitespace, then sets the indent.
 fn reindent(app: &mut App, indent: Indentation) -> Result<(), String> {
     app.require_writable()?;
-    let limit = app.config.settings.editor.undo_limit;
-    app.edit_buffer(|buffer, _| buffer.reindent(indent, limit));
+    edit_limited(app, |buffer, limit| buffer.reindent(indent, limit))?;
     app.info(format!("Reindented to {}", indent_label(indent)));
+    Ok(())
+}
+
+/// Runs a buffer edit with the configured undo limit.
+fn edit_limited(
+    app: &mut App,
+    edit: impl FnOnce(&mut Buffer, usize) -> Option<ChangeSet>,
+) -> Result<(), String> {
+    let limit = app.config.settings.editor.undo_limit;
+    app.edit_buffer(|buffer, _| edit(buffer, limit));
     Ok(())
 }
 
@@ -121,22 +131,14 @@ pub const COMMANDS: &[Def] = &[
     Def {
         id: "edit:backspace",
         input: Some(InputAction::Text(TextAction::Backspace)),
-        run: |app| {
-            let limit = app.config.settings.editor.undo_limit;
-            app.edit_buffer(|buffer, _| buffer.delete(true, limit));
-            Ok(())
-        },
+        run: |app| edit_limited(app, |buffer, limit| buffer.delete(true, limit)),
         behavior: [None, Some("Delete selected ranges")],
         ..PLAIN
     },
     Def {
         id: "edit:delete",
         input: Some(InputAction::Text(TextAction::Delete)),
-        run: |app| {
-            let limit = app.config.settings.editor.undo_limit;
-            app.edit_buffer(|buffer, _| buffer.delete(false, limit));
-            Ok(())
-        },
+        run: |app| edit_limited(app, |buffer, limit| buffer.delete(false, limit)),
         behavior: [None, Some("Delete selected ranges")],
         ..PLAIN
     },
@@ -155,29 +157,17 @@ pub const COMMANDS: &[Def] = &[
     },
     Def {
         id: "edit:tab",
-        run: |app| {
-            let limit = app.config.settings.editor.undo_limit;
-            app.edit_buffer(|buffer, _| buffer.tab(limit));
-            Ok(())
-        },
+        run: |app| edit_limited(app, |buffer, limit| buffer.tab(limit)),
         ..PLAIN
     },
     Def {
         id: "edit:indent_lines",
-        run: |app| {
-            let limit = app.config.settings.editor.undo_limit;
-            app.edit_buffer(|buffer, _| buffer.indent_lines(false, limit));
-            Ok(())
-        },
+        run: |app| edit_limited(app, |buffer, limit| buffer.indent_lines(false, limit)),
         ..PLAIN
     },
     Def {
         id: "edit:unindent_lines",
-        run: |app| {
-            let limit = app.config.settings.editor.undo_limit;
-            app.edit_buffer(|buffer, _| buffer.indent_lines(true, limit));
-            Ok(())
-        },
+        run: |app| edit_limited(app, |buffer, limit| buffer.indent_lines(true, limit)),
         ..PLAIN
     },
     Def {
@@ -278,7 +268,8 @@ pub const COMMANDS: &[Def] = &[
         id: "edit:single_cursor",
         run: |app| {
             let head = app.buffer().selections()[0].head;
-            app.buffer_mut().set_selections(vec![Selection::cursor(head)]);
+            app.buffer_mut()
+                .set_selections(vec![Selection::cursor(head)]);
             app.focus_cursor();
             // Esc in normal editing dismisses every notice, not just the newest.
             app.clear_notices();
@@ -291,7 +282,10 @@ pub const COMMANDS: &[Def] = &[
         input: Some(InputAction::Text(TextAction::SelectAll)),
         run: |app| {
             let end = app.buffer().text().len_chars();
-            app.buffer_mut().set_selections(vec![Selection { anchor: 0, head: end }]);
+            app.buffer_mut().set_selections(vec![Selection {
+                anchor: 0,
+                head: end,
+            }]);
             app.focus_cursor();
             Ok(())
         },
@@ -334,20 +328,21 @@ pub const COMMANDS: &[Def] = &[
             if line.is_none() && block.is_none() {
                 return Err("No comment token for this language".into());
             }
-            let limit = app.config.settings.editor.undo_limit;
-            app.edit_buffer(|buffer, _| buffer.toggle_comment(limit));
-            Ok(())
+            edit_limited(app, |buffer, limit| buffer.toggle_comment(limit))
         },
-        behavior: [Some("Toggle line comments"), Some("Toggle comments on selected lines")],
+        behavior: [
+            Some("Toggle line comments"),
+            Some("Toggle comments on selected lines"),
+        ],
         ..PLAIN
     },
     Def {
         id: "edit:delete_word_forward",
         input: Some(InputAction::Text(TextAction::DeleteWordForward)),
         run: |app| {
-            let limit = app.config.settings.editor.undo_limit;
-            app.edit_buffer(|buffer, _| buffer.delete_to(Direction::WordRight, limit));
-            Ok(())
+            edit_limited(app, |buffer, limit| {
+                buffer.delete_to(Direction::WordRight, limit)
+            })
         },
         ..PLAIN
     },
@@ -355,9 +350,9 @@ pub const COMMANDS: &[Def] = &[
         id: "edit:delete_word_backward",
         input: Some(InputAction::Text(TextAction::DeleteWordBackward)),
         run: |app| {
-            let limit = app.config.settings.editor.undo_limit;
-            app.edit_buffer(|buffer, _| buffer.delete_to(Direction::WordLeft, limit));
-            Ok(())
+            edit_limited(app, |buffer, limit| {
+                buffer.delete_to(Direction::WordLeft, limit)
+            })
         },
         ..PLAIN
     },
@@ -368,46 +363,30 @@ pub const COMMANDS: &[Def] = &[
             app.require_writable()?;
             let text = app.buffer().text_to_line_end();
             app.clipboard.set(text);
-            let limit = app.config.settings.editor.undo_limit;
-            app.edit_buffer(|buffer, _| buffer.delete_to(Direction::LineEnd, limit));
-            Ok(())
+            edit_limited(app, |buffer, limit| {
+                buffer.delete_to(Direction::LineEnd, limit)
+            })
         },
         ..PLAIN
     },
     Def {
         id: "edit:move_lines_up",
-        run: |app| {
-            let limit = app.config.settings.editor.undo_limit;
-            app.edit_buffer(|buffer, _| buffer.move_lines(false, limit));
-            Ok(())
-        },
+        run: |app| edit_limited(app, |buffer, limit| buffer.move_lines(false, limit)),
         ..PLAIN
     },
     Def {
         id: "edit:move_lines_down",
-        run: |app| {
-            let limit = app.config.settings.editor.undo_limit;
-            app.edit_buffer(|buffer, _| buffer.move_lines(true, limit));
-            Ok(())
-        },
+        run: |app| edit_limited(app, |buffer, limit| buffer.move_lines(true, limit)),
         ..PLAIN
     },
     Def {
         id: "edit:join_below",
-        run: |app| {
-            let limit = app.config.settings.editor.undo_limit;
-            app.edit_buffer(|buffer, _| buffer.join_lines(false, limit));
-            Ok(())
-        },
+        run: |app| edit_limited(app, |buffer, limit| buffer.join_lines(false, limit)),
         ..PLAIN
     },
     Def {
         id: "edit:join_above",
-        run: |app| {
-            let limit = app.config.settings.editor.undo_limit;
-            app.edit_buffer(|buffer, _| buffer.join_lines(true, limit));
-            Ok(())
-        },
+        run: |app| edit_limited(app, |buffer, limit| buffer.join_lines(true, limit)),
         ..PLAIN
     },
     Def {

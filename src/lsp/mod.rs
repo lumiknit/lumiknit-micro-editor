@@ -129,10 +129,11 @@ pub enum Event {
         Result<Vec<lsp_types::TextEdit>, String>,
     ),
     Hover(Origin, Result<Option<String>, String>),
+    SignatureHelp(Origin, Result<Option<String>, String>),
     Rename(Encoding, Result<WorkspaceChanges, String>),
     References(Result<Vec<Target>, String>),
     CodeActions(Encoding, Result<Vec<CodeActionOrCommand>, String>),
-    ResolvedAction(Encoding, Result<CodeAction, String>),
+    ResolvedAction(Encoding, Result<Box<CodeAction>, String>),
     CommandDone(Result<(), String>),
     /// `workspace/applyEdit` from a server, usually after a command ran.
     ServerEdit(EditRequest, Encoding, Result<WorkspaceChanges, String>),
@@ -144,6 +145,7 @@ pub(super) enum Request {
     Completion,
     Formatting,
     Hover,
+    SignatureHelp,
     Rename,
     References,
     CodeAction,
@@ -159,6 +161,7 @@ impl Request {
             Self::Completion => "textDocument/completion",
             Self::Formatting => "textDocument/formatting",
             Self::Hover => "textDocument/hover",
+            Self::SignatureHelp => "textDocument/signatureHelp",
             Self::Rename => "textDocument/rename",
             Self::References => "textDocument/references",
             Self::CodeAction => "textDocument/codeAction",
@@ -219,6 +222,25 @@ impl Diagnostics {
             .items
             .partition_point(|item| item.range.start < range.end);
         &self.items[first..last.max(first)]
+    }
+
+    /// Index of the diagnostic after `offset` when `forward`, else the one before it. Only
+    /// diagnostics starting strictly after (before) `offset` count, so the one under the
+    /// cursor is skipped. The search wraps around at both ends.
+    pub fn step(&self, offset: usize, forward: bool) -> Option<usize> {
+        let len = self.items.len();
+        if len == 0 {
+            return None;
+        }
+        if forward {
+            let next = self
+                .items
+                .partition_point(|item| item.range.start <= offset);
+            Some(if next < len { next } else { 0 })
+        } else {
+            let before = self.items.partition_point(|item| item.range.start < offset);
+            Some(if before > 0 { before - 1 } else { len - 1 })
+        }
     }
 
     /// Diagnostics intersecting `range`. Empty diagnostics count as one cell.
@@ -480,7 +502,11 @@ impl Lsp {
     /// Shuts down every server that no open document uses. A later attach starts one again.
     pub fn stop_unused_servers(&mut self) {
         for index in 0..self.servers.len() {
-            if self.documents.values().any(|document| document.server == index) {
+            if self
+                .documents
+                .values()
+                .any(|document| document.server == index)
+            {
                 continue;
             }
             let server = &mut self.servers[index];
@@ -508,7 +534,6 @@ impl Lsp {
         self.servers.iter().any(|server| server.transport.is_some())
     }
 
-    /// Whether a request is waiting for its response, so one is expected soon.
     /// Puts `items` on the document at `path`, as a server's publish would. For tests that
     /// need diagnostics without a server.
     #[cfg(test)]
@@ -531,6 +556,7 @@ impl Lsp {
         document.set_diagnostics(Diagnostics::new(items));
     }
 
+    /// Whether a request is waiting for its response, so one is expected soon.
     pub fn busy(&self) -> bool {
         self.servers
             .iter()
@@ -625,19 +651,19 @@ impl Lsp {
             .ok_or_else(|| "Language server is disconnected".into())
     }
 
-    /// Sends a request about the position at `offset`. `extra` holds the request's other
-    /// params, merged into the `textDocument` and `position` body.
+    /// Sends a request about the position at `offset`. `feature` is the capability check and
+    /// the message when it fails. `extra` holds the request's other params, merged into the
+    /// `textDocument` and `position` body.
     fn position_request(
         &mut self,
         path: &Path,
         offset: usize,
         text: &Rope,
-        supported: impl Fn(&Capabilities) -> bool,
-        unsupported: &str,
+        feature: (impl Fn(&Capabilities) -> bool, &str),
         request: Request,
         extra: Value,
     ) -> Result<(), String> {
-        let ready = self.ready(path, offset, supported, unsupported)?;
+        let ready = self.ready(path, offset, feature.0, feature.1)?;
         let params = with_extra(
             json!({
                 "textDocument": { "uri": ready.uri.as_str() },
@@ -673,12 +699,12 @@ impl Lsp {
         offset: usize,
         text: &Rope,
     ) -> Result<(), String> {
+        let unsupported = format!("Language server does not provide {}s", kind.noun());
         self.position_request(
             path,
             offset,
             text,
-            |caps| kind.supported(caps),
-            &format!("Language server does not provide {}s", kind.noun()),
+            (|caps: &Capabilities| kind.supported(caps), &unsupported),
             Request::Jump(kind),
             json!({}),
         )
@@ -785,9 +811,28 @@ impl Lsp {
             path,
             offset,
             text,
-            |caps| caps.hover,
-            "Language server does not provide hover",
+            (|caps| caps.hover, "Language server does not provide hover"),
             Request::Hover,
+            json!({}),
+        )
+    }
+
+    /// Asks for signature help at `offset`. The answer comes back as `Event::SignatureHelp`.
+    pub fn signature_help(
+        &mut self,
+        path: &Path,
+        offset: usize,
+        text: &Rope,
+    ) -> Result<(), String> {
+        self.position_request(
+            path,
+            offset,
+            text,
+            (
+                |caps| caps.signature_help,
+                "Language server does not provide signature help",
+            ),
+            Request::SignatureHelp,
             json!({}),
         )
     }
@@ -803,8 +848,10 @@ impl Lsp {
             path,
             offset,
             text,
-            |caps| caps.rename,
-            "Language server does not support rename",
+            (
+                |caps| caps.rename,
+                "Language server does not support rename",
+            ),
             Request::Rename,
             json!({ "newName": new_name }),
         )
@@ -815,8 +862,10 @@ impl Lsp {
             path,
             offset,
             text,
-            |caps| caps.references,
-            "Language server does not provide references",
+            (
+                |caps| caps.references,
+                "Language server does not provide references",
+            ),
             Request::References,
             json!({ "context": { "includeDeclaration": true } }),
         )
@@ -943,11 +992,10 @@ impl Lsp {
             if let Some(id) = message.get("id") {
                 if method == "workspace/applyEdit" {
                     let encoding = server.capabilities.as_ref().map(|caps| caps.encoding);
-                    let edit = serde_json::from_value::<WorkspaceEdit>(
-                        message["params"]["edit"].clone(),
-                    )
-                    .map(workspace_changes)
-                    .map_err(|error| format!("Invalid edit from server: {error}"));
+                    let edit =
+                        serde_json::from_value::<WorkspaceEdit>(message["params"]["edit"].clone())
+                            .map(workspace_changes)
+                            .map_err(|error| format!("Invalid edit from server: {error}"));
                     events.push(Event::ServerEdit(
                         EditRequest {
                             server: index,
@@ -1077,6 +1125,13 @@ impl Lsp {
                             );
                             events.push(Event::Hover(origin, result));
                         }
+                        Request::SignatureHelp => {
+                            let result = error.map_or_else(
+                                || signature_text(message["result"].clone()).map(Some),
+                                |error| Err(error.to_owned()),
+                            );
+                            events.push(Event::SignatureHelp(origin, result));
+                        }
                         Request::Rename => {
                             let result = error.map_or_else(
                                 || workspace_edit_result(message["result"].clone()),
@@ -1108,6 +1163,7 @@ impl Lsp {
                             let result = error.map_or_else(
                                 || {
                                     serde_json::from_value::<CodeAction>(message["result"].clone())
+                                        .map(Box::new)
                                         .map_err(|error| format!("Invalid code action: {error}"))
                                 },
                                 |error| Err(error.to_owned()),
@@ -1151,12 +1207,14 @@ fn breaks_crlf(change: &ChangeSet) -> bool {
         for edit in batch.iter().rev() {
             let (lone, starts_with_lf) = match &edit.replacement {
                 Replacement::Empty => (false, false),
-                Replacement::Text(replacement) => {
-                    (contains_lone_cr_str(replacement), replacement.starts_with('\n'))
-                }
-                Replacement::Rope(replacement) => {
-                    (contains_lone_cr(replacement), replacement.get_char(0) == Some('\n'))
-                }
+                Replacement::Text(replacement) => (
+                    contains_lone_cr_str(replacement),
+                    replacement.starts_with('\n'),
+                ),
+                Replacement::Rope(replacement) => (
+                    contains_lone_cr(replacement),
+                    replacement.get_char(0) == Some('\n'),
+                ),
             };
             let splits = splits_crlf(&text, edit.range.start) && !starts_with_lf;
             if splits || lone {
@@ -1254,22 +1312,105 @@ fn document_symbols(value: Value, path: &Path, encoding: Encoding) -> Result<Vec
 
 /// Plain text of a hover result. Markdown is kept as it is.
 fn hover_text(value: Value) -> Result<Option<String>, String> {
-    let hover: Option<Hover> = serde_json::from_value(value)
-        .map_err(|error| format!("Invalid hover result: {error}"))?;
+    let hover: Option<Hover> =
+        serde_json::from_value(value).map_err(|error| format!("Invalid hover result: {error}"))?;
     let marked = |item: MarkedString| match item {
         MarkedString::String(text) => text,
         MarkedString::LanguageString(code) => code.value,
     };
     Ok(hover.map(|hover| match hover.contents {
         HoverContents::Scalar(item) => marked(item),
-        HoverContents::Array(items) => items.into_iter().map(marked).collect::<Vec<_>>().join("\n\n"),
+        HoverContents::Array(items) => items
+            .into_iter()
+            .map(marked)
+            .collect::<Vec<_>>()
+            .join("\n\n"),
         HoverContents::Markup(markup) => markup.value,
     }))
 }
 
+/// Plain text of a signature help result. It shows the active signature with the active
+/// parameter in brackets, then the documentation of that parameter and of the signature.
+/// An empty result is an error, so the app reports it as a failed request.
+fn signature_text(value: Value) -> Result<String, String> {
+    use lsp_types::{Documentation, ParameterLabel, SignatureHelp};
+    let help: Option<SignatureHelp> = serde_json::from_value(value)
+        .map_err(|error| format!("Invalid signature help result: {error}"))?;
+    let none = "No signature help here";
+    let help = help.ok_or(none)?;
+    let wanted = help.active_signature.unwrap_or(0) as usize;
+    let (shown, signature) = match help.signatures.get(wanted) {
+        Some(signature) => (wanted, signature),
+        None => (0, help.signatures.first().ok_or(none)?),
+    };
+    let active = signature
+        .active_parameter
+        .or(help.active_parameter)
+        .map(|index| index as usize);
+    let parameter = active.and_then(|index| signature.parameters.as_ref()?.get(index));
+    let label = &signature.label;
+    let span = parameter.and_then(|parameter| match &parameter.label {
+        ParameterLabel::LabelOffsets([start, end]) => utf16_span(label, *start, *end),
+        ParameterLabel::Simple(text) => label
+            .find(text.as_str())
+            .map(|start| start..start + text.len()),
+    });
+    let mut lines = Vec::new();
+    if help.signatures.len() > 1 {
+        lines.push(format!("({}/{})", shown + 1, help.signatures.len()));
+    }
+    lines.push(match span {
+        Some(span) => format!(
+            "{}[{}]{}",
+            &label[..span.start],
+            &label[span.clone()],
+            &label[span.end..]
+        ),
+        None => label.clone(),
+    });
+    let text = |documentation: Option<&Documentation>| match documentation? {
+        Documentation::String(text) => Some(text.clone()),
+        Documentation::MarkupContent(markup) => Some(markup.value.clone()),
+    };
+    for doc in [
+        parameter.and_then(|parameter| text(parameter.documentation.as_ref())),
+        text(signature.documentation.as_ref()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|doc| !doc.trim().is_empty())
+    {
+        lines.push(String::new());
+        lines.push(doc);
+    }
+    Ok(lines.join("\n"))
+}
+
+/// Byte range of the UTF-16 offsets `start..end` in `text`. `None` when an offset falls
+/// outside the text or inside a character.
+fn utf16_span(text: &str, start: u32, end: u32) -> Option<Range<usize>> {
+    // The byte where UTF-16 unit `wanted` starts. Units only grow, so a unit that a
+    // character skips over (a surrogate pair's second half) is never found.
+    let byte_at = |wanted: u32| {
+        let mut units = 0u32;
+        for (byte, ch) in text.char_indices() {
+            if units == wanted {
+                return Some(byte);
+            }
+            if units > wanted {
+                return None;
+            }
+            units += ch.len_utf16() as u32;
+        }
+        (units == wanted).then_some(text.len())
+    };
+    let span = byte_at(start)?..byte_at(end)?;
+    (span.start <= span.end).then_some(span)
+}
+
 fn workspace_edit_result(value: Value) -> Result<WorkspaceChanges, String> {
-    let edit: Option<WorkspaceEdit> = serde_json::from_value(value)
-        .map_err(|error| format!("Invalid rename result: {error}"))?;
+    let edit: Option<WorkspaceEdit> =
+        serde_json::from_value(value).map_err(|error| format!("Invalid rename result: {error}"))?;
     Ok(edit.map_or_else(WorkspaceChanges::default, workspace_changes))
 }
 
@@ -1304,7 +1445,11 @@ pub fn workspace_changes(edit: WorkspaceEdit) -> WorkspaceChanges {
                 lsp_types::OneOf::Right(annotated) => annotated.text_edit,
             })
             .collect();
-        groups.push((document.text_document.uri, document.text_document.version, edits));
+        groups.push((
+            document.text_document.uri,
+            document.text_document.version,
+            edits,
+        ));
     };
     match edit.document_changes {
         Some(DocumentChanges::Edits(documents)) => {
@@ -1396,8 +1541,8 @@ mod tests {
     #[test]
     fn workspace_edit_groups_text_edits_per_file_and_skips_file_operations() {
         use lsp_types::{
-            AnnotatedTextEdit, DocumentChangeOperation, DocumentChanges, OneOf, Range,
-            ResourceOp, TextDocumentEdit, TextEdit as LspEdit, WorkspaceEdit,
+            AnnotatedTextEdit, DocumentChangeOperation, DocumentChanges, OneOf, Range, ResourceOp,
+            TextDocumentEdit, TextEdit as LspEdit, WorkspaceEdit,
         };
         let uri = |name: &str| {
             Url::from_file_path(std::env::temp_dir().join(name))
@@ -1420,10 +1565,13 @@ mod tests {
                 DocumentChangeOperation::Edit(document(
                     "a.rs",
                     Some(3),
-                    vec![OneOf::Left(edit("x")), OneOf::Right(AnnotatedTextEdit {
-                        text_edit: edit("y"),
-                        annotation_id: "id".into(),
-                    })],
+                    vec![
+                        OneOf::Left(edit("x")),
+                        OneOf::Right(AnnotatedTextEdit {
+                            text_edit: edit("y"),
+                            annotation_id: "id".into(),
+                        }),
+                    ],
                 )),
                 DocumentChangeOperation::Op(ResourceOp::Delete(lsp_types::DeleteFile {
                     uri: uri("gone.rs"),
@@ -1438,7 +1586,11 @@ mod tests {
         let file = &changes.files[0];
         assert!(file.path.ends_with("a.rs"));
         assert_eq!(file.version, Some(3));
-        let texts: Vec<_> = file.edits.iter().map(|edit| edit.new_text.as_str()).collect();
+        let texts: Vec<_> = file
+            .edits
+            .iter()
+            .map(|edit| edit.new_text.as_str())
+            .collect();
         assert_eq!(texts, ["x", "y", "z"]);
     }
 
@@ -1534,5 +1686,77 @@ mod tests {
         assert!(breaks_crlf(&crlf(2, "x")));
         assert!(breaks_crlf(&crlf(2, "\r\n")));
         assert!(breaks_crlf(&crlf(1, "\r")));
+    }
+
+    #[test]
+    fn diagnostic_step_moves_forward_and_back_and_wraps() {
+        let items = Diagnostics::new(vec![diagnostic(0..2), diagnostic(5..6), diagnostic(9..10)]);
+        // Forward starts strictly after the cursor.
+        assert_eq!(items.step(0, true), Some(1));
+        assert_eq!(items.step(3, true), Some(1));
+        assert_eq!(items.step(5, true), Some(2));
+        // Past the last one, forward wraps to the first.
+        assert_eq!(items.step(9, true), Some(0));
+        assert_eq!(items.step(20, true), Some(0));
+        // Backward starts strictly before the cursor.
+        assert_eq!(items.step(9, false), Some(1));
+        assert_eq!(items.step(6, false), Some(1));
+        assert_eq!(items.step(5, false), Some(0));
+        // Before the first one, backward wraps to the last.
+        assert_eq!(items.step(0, false), Some(2));
+        assert_eq!(Diagnostics::default().step(3, true), None);
+        assert_eq!(Diagnostics::default().step(3, false), None);
+    }
+
+    #[test]
+    fn signature_help_marks_active_parameter_and_shows_docs() {
+        let ascii = json!({
+            "signatures": [{
+                "label": "fn add(a: i32, b: i32) -> i32",
+                "documentation": "Adds two numbers.",
+                "parameters": [
+                    { "label": [7, 13] },
+                    { "label": "b: i32", "documentation": "Second operand." }
+                ]
+            }],
+            "activeSignature": 0,
+            "activeParameter": 1
+        });
+        assert_eq!(
+            signature_text(ascii).unwrap(),
+            "fn add(a: i32, [b: i32]) -> i32\n\nSecond operand.\n\nAdds two numbers."
+        );
+
+        // Offsets count UTF-16 units, so the emoji takes two of them.
+        let utf16 = json!({
+            "signatures": [{
+                "label": "f(\u{1F600}, x)",
+                "parameters": [{ "label": [2, 4] }, { "label": [6, 7] }]
+            }],
+            "activeParameter": 0
+        });
+        assert_eq!(signature_text(utf16).unwrap(), "f([\u{1F600}], x)");
+
+        // The per-signature active parameter wins, and several signatures show a counter.
+        let overloads = json!({
+            "signatures": [
+                { "label": "g(a)", "parameters": [{ "label": "a" }], "activeParameter": 0 },
+                { "label": "g(a, b)", "parameters": [{ "label": "a" }, { "label": "b" }] }
+            ],
+            "activeSignature": 1,
+            "activeParameter": 0
+        });
+        assert_eq!(signature_text(overloads).unwrap(), "(2/2)\ng([a], b)");
+
+        // Out-of-range offsets leave the label unmarked.
+        let bad = json!({
+            "signatures": [{ "label": "h()", "parameters": [{ "label": [9, 12] }] }],
+            "activeParameter": 0
+        });
+        assert_eq!(signature_text(bad).unwrap(), "h()");
+
+        assert!(signature_text(Value::Null).is_err());
+        assert!(signature_text(json!({ "signatures": [] })).is_err());
+        assert!(signature_text(json!("nope")).is_err());
     }
 }

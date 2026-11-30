@@ -126,7 +126,10 @@ mod tests {
             GotoInput::File("/abs/path")
         ));
         assert!(matches!(GotoInput::parse(" >x"), GotoInput::File(">x")));
-        assert!(matches!(GotoInput::parse(" a.rs:3"), GotoInput::File("a.rs:3")));
+        assert!(matches!(
+            GotoInput::parse(" a.rs:3"),
+            GotoInput::File("a.rs:3")
+        ));
         assert!(matches!(GotoInput::parse(" "), GotoInput::File("")));
     }
 
@@ -139,18 +142,36 @@ mod tests {
         assert!(matches!(GotoInput::parse("@sym"), GotoInput::Symbol("sym")));
         assert!(matches!(
             GotoInput::parse("main.rs:7"),
-            GotoInput::Line { file: "main.rs", line: 7, column: None }
+            GotoInput::Line {
+                file: "main.rs",
+                line: 7,
+                column: None
+            }
         ));
         assert!(matches!(
             GotoInput::parse("main.go:34:3"),
-            GotoInput::Line { file: "main.go", line: 34, column: Some(3) }
+            GotoInput::Line {
+                file: "main.go",
+                line: 34,
+                column: Some(3)
+            }
         ));
         assert!(matches!(
             GotoInput::parse(":12"),
-            GotoInput::Line { file: "", line: 12, column: None }
+            GotoInput::Line {
+                file: "",
+                line: 12,
+                column: None
+            }
         ));
-        assert!(matches!(GotoInput::parse("main.rs:"), GotoInput::File("main.rs")));
-        assert!(matches!(GotoInput::parse("main.rs"), GotoInput::File("main.rs")));
+        assert!(matches!(
+            GotoInput::parse("main.rs:"),
+            GotoInput::File("main.rs")
+        ));
+        assert!(matches!(
+            GotoInput::parse("main.rs"),
+            GotoInput::File("main.rs")
+        ));
         let finder = Finder {
             root: None,
             targets: Vec::new(),

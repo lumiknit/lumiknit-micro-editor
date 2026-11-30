@@ -58,7 +58,11 @@ impl App {
         self.pending_char = Some(input);
         self.popup = Some(Popup::Keys(Keys {
             title: title.into(),
-            hints: hints.iter().map(|hint| hint.to_string()).collect::<Vec<_>>().into(),
+            hints: hints
+                .iter()
+                .map(|hint| hint.to_string())
+                .collect::<Vec<_>>()
+                .into(),
         }));
     }
 
@@ -131,14 +135,48 @@ mod tests {
         press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
         assert!(matches!(app.popup, Some(Popup::Keys(_))));
         press(&mut app, KeyCode::Char('('), KeyModifiers::NONE);
-        assert_eq!(app.buffer().selections(), [Selection { anchor: 6, head: 7 }]);
+        assert_eq!(
+            app.buffer().selections(),
+            [Selection { anchor: 6, head: 7 }]
+        );
         assert!(app.popup.is_none());
 
         press(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
         press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        assert_eq!(app.latest_notice().map(|n| n.text.as_str()), Some("Cancelled"));
-        assert_eq!(app.buffer().selections(), [Selection { anchor: 6, head: 7 }]);
+        assert_eq!(
+            app.latest_notice().map(|n| n.text.as_str()),
+            Some("Cancelled")
+        );
+        assert_eq!(
+            app.buffer().selections(),
+            [Selection { anchor: 6, head: 7 }]
+        );
+    }
+
+    #[test]
+    fn ctrl_held_object_character_selects_the_same_object() {
+        // ctrl+i arrives as Tab in a terminal, which is what `ctrl+k tab` binds to inside.
+        let mut plain = App::for_tests(vec![]);
+        plain.paste("f(a, (b))");
+        plain.set_cursor(6);
+        press(&mut plain, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        press(&mut plain, KeyCode::Tab, KeyModifiers::NONE);
+        press(&mut plain, KeyCode::Char('('), KeyModifiers::NONE);
+
+        let mut held = App::for_tests(vec![]);
+        held.paste("f(a, (b))");
+        held.set_cursor(6);
+        press(&mut held, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        press(&mut held, KeyCode::Tab, KeyModifiers::NONE);
+        press(&mut held, KeyCode::Char('b'), KeyModifiers::CONTROL);
+
+        assert_eq!(held.buffer().selections(), plain.buffer().selections());
+        assert!(held.popup.is_none());
+        assert_ne!(
+            held.latest_notice().map(|n| n.text.as_str()),
+            Some("Cancelled")
+        );
     }
 
     #[test]
@@ -161,5 +199,60 @@ mod tests {
         press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
         press(&mut app, KeyCode::Char('"'), KeyModifiers::NONE);
         assert_eq!(app.buffer().text().to_string(), "ab cd");
+    }
+}
+
+#[cfg(test)]
+mod scratch_probe {
+    use crate::app::App;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    fn run(codes: &[(KeyCode, KeyModifiers)]) -> String {
+        let mut app = App::for_tests(vec![]);
+        app.paste("::abc::");
+        app.set_cursor(3);
+        for (c, m) in codes {
+            app.key(KeyEvent::new(*c, *m));
+        }
+        format!(
+            "{:?} | {:?}",
+            app.latest_notice().map(|n| n.text.clone()),
+            app.buffer().selections()
+        )
+    }
+    #[test]
+    fn probe() {
+        let k = (KeyCode::Char('k'), KeyModifiers::CONTROL);
+        eprintln!(
+            "PROBE tab: {}",
+            run(&[
+                k,
+                (KeyCode::Tab, KeyModifiers::NONE),
+                (KeyCode::Char(':'), KeyModifiers::NONE)
+            ])
+        );
+        eprintln!(
+            "PROBE ctrl-i char: {}",
+            run(&[
+                k,
+                (KeyCode::Char('i'), KeyModifiers::CONTROL),
+                (KeyCode::Char(':'), KeyModifiers::NONE)
+            ])
+        );
+        eprintln!(
+            "PROBE ctrl-i char then ctrl-colon-ish: {}",
+            run(&[
+                k,
+                (KeyCode::Char('i'), KeyModifiers::CONTROL),
+                (KeyCode::Char(':'), KeyModifiers::CONTROL)
+            ])
+        );
+        eprintln!(
+            "PROBE tab then -: {}",
+            run(&[
+                k,
+                (KeyCode::Tab, KeyModifiers::NONE),
+                (KeyCode::Char('-'), KeyModifiers::NONE)
+            ])
+        );
     }
 }

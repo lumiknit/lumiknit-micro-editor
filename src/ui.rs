@@ -3,6 +3,7 @@ mod popup;
 pub(crate) mod screen;
 mod status;
 
+use crate::popup::render::{Overlay, search_overlay};
 use crate::{
     app::{App, Hit, HitTarget},
     layout::{Viewport, VisibleRow},
@@ -17,15 +18,15 @@ use crossterm::{
     terminal::{self, Clear, ClearType},
 };
 use editor::{CachedRow, EditorRows, Geometry};
-use crate::popup::render::{Overlay, search_overlay};
 use popup::build_popup;
 use screen::{Row, Style};
 use status::{StatusHits, status_row};
 use std::{
     io::{self, Write},
     ops::Range,
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -47,11 +48,9 @@ impl ScrollPosition {
         }
         let size = (height * self.visible / self.total).clamp(1, height);
         let remaining = self.total.saturating_sub(self.visible);
-        let start = if remaining == 0 {
-            0
-        } else {
-            (height - size) * self.start.min(remaining) / remaining
-        };
+        let start = ((height - size) * self.start.min(remaining))
+            .checked_div(remaining)
+            .unwrap_or(0);
         start..start + size
     }
 
@@ -156,10 +155,12 @@ impl ScreenLayout {
 /// in the first text column when the gutter has no columns. The rest of the row is blank.
 fn past_end_row(geometry: Geometry, width: usize, theme: &Theme) -> Row {
     let gutter = geometry.diagnostic_gutter || geometry.diff_gutter || geometry.number_width != 0;
-    let column = if gutter { 0 } else { usize::from(geometry.markers) };
-    let style = theme
-        .style("ui.gutter.eof")
-        .map_or(Style::Dim, Style::Themed);
+    let column = if gutter {
+        0
+    } else {
+        usize::from(geometry.markers)
+    };
+    let style = theme.style_or("ui.gutter.eof", Style::Dim);
     let mut row = Row::default();
     if column < width {
         row.spaces(column, Style::Plain);
@@ -319,8 +320,14 @@ impl PaneFrame {
         } else {
             Vec::new()
         };
-        let (status, status_hits) =
-            status_row(app, pane, (current_line, column), color_selection, width, cwd);
+        let (status, status_hits) = status_row(
+            app,
+            pane,
+            (current_line, column),
+            color_selection,
+            width,
+            cwd,
+        );
         Self {
             rect,
             viewport,
@@ -365,7 +372,11 @@ impl PaneFrame {
             &self.status
         } else {
             self.body[row].as_ref().map_or_else(
-                || self.past_end.as_ref().unwrap_or_else(|| self.blank.as_ref()),
+                || {
+                    self.past_end
+                        .as_ref()
+                        .unwrap_or_else(|| self.blank.as_ref())
+                },
                 |cached| &cached.paint,
             )
         }
@@ -407,7 +418,6 @@ impl Frame {
     fn build(app: &mut App, width: u16, height: u16, previous: Option<&Self>) -> Self {
         let active = app.active_pane();
         let now = Instant::now();
-        let cwd = std::env::current_dir().ok();
         let layout = ScreenLayout::new(width, height, app.split(), active);
         let active_rect = layout.panes[active].unwrap();
         // Overlays sit above the status line in the active pane.
@@ -431,7 +441,7 @@ impl Frame {
                 if pane == active { search_rows } else { 0 },
                 old,
                 now,
-                cwd.as_deref(),
+                process_dir(),
             ))
         });
         let active_pane = panes[active].as_ref().unwrap();
@@ -587,8 +597,7 @@ impl Renderer {
                 .queue(Clear(ClearType::All))?;
             if let Some((divider, glyph)) = frame.layout.divider {
                 let width = usize::from(divider.width);
-                let mut row = Row::default();
-                row.push(&glyph.repeat(width), width, Style::Dim);
+                let row = divider_row(glyph, width);
                 for y in divider.rows() {
                     row.write(out, divider.x, y, 0..width)?;
                 }
@@ -601,9 +610,7 @@ impl Renderer {
             && let Some(old) = old_popup
         {
             let columns = divider.columns();
-            let width = usize::from(divider.width);
-            let mut row = Row::default();
-            row.push(&glyph.repeat(width), width, Style::Dim);
+            let row = divider_row(glyph, usize::from(divider.width));
             for y in divider.rows() {
                 if let Some(restore) =
                     overlay_cover(Some(old), y).and_then(|cover| intersection(&cover, &columns))
@@ -713,6 +720,20 @@ impl Renderer {
     }
 }
 
+/// The process directory. The editor never changes it (shells get their own cwd), so it is
+/// read once instead of on every frame.
+fn process_dir() -> Option<&'static Path> {
+    static CWD: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CWD.get_or_init(|| std::env::current_dir().ok()).as_deref()
+}
+
+/// A divider line of `width` cells filled with `glyph`, drawn dim.
+fn divider_row(glyph: &str, width: usize) -> Row {
+    let mut row = Row::default();
+    row.push(&glyph.repeat(width), width, Style::Dim);
+    row
+}
+
 fn overlay_cover(overlay: Option<&Overlay>, y: u16) -> Option<Range<usize>> {
     let rect = overlay?.rect;
     rect.rows().contains(&y).then(|| rect.columns())
@@ -767,7 +788,11 @@ mod tests {
         let footer = |app: &mut App| {
             let frame = Frame::build(app, 80, 20, None);
             let overlay = frame.popup.unwrap();
-            let texts: Vec<String> = overlay.rows.iter().map(|row| row.paint.plain_text()).collect();
+            let texts: Vec<String> = overlay
+                .rows
+                .iter()
+                .map(|row| row.paint.plain_text())
+                .collect();
             texts.into_iter().last().unwrap_or_default()
         };
         assert!(footer(&mut app).contains("hidden: off · ctrl+."));
@@ -807,10 +832,18 @@ mod tests {
         assert_eq!((popup.rect.x, popup.rect.y), (cursor.0, cursor.1 + 1));
         // `[autocomplete] border = true` (default) adds frame edges as the first and last rows.
         let last = popup.rows.len() - 1;
-        assert!(popup.rows.iter().enumerate().all(|(index, row)| {
-            row.menu_index.is_some() || index == 0 || index == last
-        }));
-        assert!(popup.rows[1..last].iter().all(|row| row.menu_index.is_some()));
+        assert!(
+            popup
+                .rows
+                .iter()
+                .enumerate()
+                .all(|(index, row)| { row.menu_index.is_some() || index == 0 || index == last })
+        );
+        assert!(
+            popup.rows[1..last]
+                .iter()
+                .all(|row| row.menu_index.is_some())
+        );
 
         let frame = Frame::build(&mut app, 80, 5, None);
         let cursor = frame.cursor.unwrap();
@@ -841,9 +874,18 @@ mod tests {
         let frame = Frame::build(&mut app, 80, 12, None);
         let overlay = frame.popup.unwrap();
         // Both blocks sit at the right edge, and the notice is above the diagnostic.
-        assert_eq!((overlay.rect.x + overlay.rect.width, overlay.rect.y), (80, 0));
-        let texts: Vec<String> = overlay.rows.iter().map(|row| row.paint.plain_text()).collect();
-        let notice = texts.iter().position(|text| text.contains("Unknown key sequence"));
+        assert_eq!(
+            (overlay.rect.x + overlay.rect.width, overlay.rect.y),
+            (80, 0)
+        );
+        let texts: Vec<String> = overlay
+            .rows
+            .iter()
+            .map(|row| row.paint.plain_text())
+            .collect();
+        let notice = texts
+            .iter()
+            .position(|text| text.contains("Unknown key sequence"));
         let diagnostic = texts.iter().position(|text| text.contains("mismatched"));
         assert!(matches!((notice, diagnostic), (Some(n), Some(d)) if n < d));
         // Each row spans the full box, so the blocks are right-aligned in it.
@@ -1107,7 +1149,10 @@ mod tests {
         // The position item runs `nav:goto_line`, which asks for a line.
         assert!(matches!(
             app.popup,
-            Some(Popup::Prompt(crate::app::Prompt { kind: crate::app::PromptKind::GotoLine, .. }))
+            Some(Popup::Prompt(crate::app::Prompt {
+                kind: crate::app::PromptKind::GotoLine,
+                ..
+            }))
         ));
         let frame = Frame::build(&mut app, 80, 19, Some(&frame));
         mouse(
@@ -1201,11 +1246,24 @@ mod tests {
             text_width: 4,
             left: 0,
         };
-        assert_eq!(past_end_row(geometry(false, false), 6, &theme).plain_text(), "~     ");
-        assert_eq!(past_end_row(geometry(false, true), 6, &theme).plain_text(), " ~    ");
-        assert_eq!(past_end_row(geometry(true, false), 6, &theme).plain_text(), "~     ");
+        assert_eq!(
+            past_end_row(geometry(false, false), 6, &theme).plain_text(),
+            "~     "
+        );
+        assert_eq!(
+            past_end_row(geometry(false, true), 6, &theme).plain_text(),
+            " ~    "
+        );
+        assert_eq!(
+            past_end_row(geometry(true, false), 6, &theme).plain_text(),
+            "~     "
+        );
         let styled = past_end_row(geometry(true, false), 6, &theme).styled_spans();
-        assert!(styled.iter().any(|(text, style)| text == "~" && *style != Style::Plain));
+        assert!(
+            styled
+                .iter()
+                .any(|(text, style)| text == "~" && *style != Style::Plain)
+        );
     }
 
     #[test]

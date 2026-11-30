@@ -136,7 +136,14 @@ fn explorer_rows(
             !((!hidden && is_hidden_name(&entry.name) && !filter.starts_with('.'))
                 || !entry.name.to_lowercase().starts_with(&filter))
         })
-        .map(|entry| (entry.file, entry.name.clone(), entry.path.clone(), entry.kind))
+        .map(|entry| {
+            (
+                entry.file,
+                entry.name.clone(),
+                entry.path.clone(),
+                entry.kind,
+            )
+        })
         .collect();
     if browsing {
         push(folder.join(".."), "../".into(), Some(FileKind::Directory));
@@ -217,7 +224,15 @@ mod tests {
         std::fs::write(dir.path().join(".secret"), "").unwrap();
         std::fs::write(dir.path().join("open.txt"), "").unwrap();
         let explorer = Explorer::new(dir.path().to_path_buf(), false);
-        assert!(!texts(explorer.rows("", false)).iter().any(|name| name == ".secret"));
-        assert!(texts(explorer.rows("", true)).iter().any(|name| name == ".secret"));
+        assert!(
+            !texts(explorer.rows("", false))
+                .iter()
+                .any(|name| name == ".secret")
+        );
+        assert!(
+            texts(explorer.rows("", true))
+                .iter()
+                .any(|name| name == ".secret")
+        );
     }
 }

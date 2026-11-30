@@ -235,7 +235,11 @@ impl App {
 
     /// Indexes of the documents shown in a pane.
     fn shown_documents(&self) -> Vec<usize> {
-        self.panes.entries.iter().map(|entry| entry.document).collect()
+        self.panes
+            .entries
+            .iter()
+            .map(|entry| entry.document)
+            .collect()
     }
 
     /// The second file of a two-file comparison, and the key of its diff against the first.
@@ -244,7 +248,10 @@ impl App {
         if comparison.saved.is_some() {
             return None;
         }
-        let (old, new) = (self.panes.entries[0].document, self.panes.entries[1].document);
+        let (old, new) = (
+            self.panes.entries[0].document,
+            self.panes.entries[1].document,
+        );
         (old != new).then(|| {
             (
                 new,
@@ -285,7 +292,12 @@ impl App {
                         changed = true;
                     }
                 }
-                Output::Diff { id, kind, key, diff } => {
+                Output::Diff {
+                    id,
+                    kind,
+                    key,
+                    diff,
+                } => {
                     let Some(document) = self.documents.iter_mut().find(|doc| doc.id == id) else {
                         continue;
                     };
@@ -317,10 +329,12 @@ impl App {
                     base: document.git.baseline.clone(),
                     text: document.buffer.text().clone(),
                 };
-                match self.git.worker.submit(job) {
-                    Ok(()) => document.git.gutter.requested = Some(gutter_key),
-                    Err(Unavailable) => unavailable = true,
-                }
+                unavailable |= !request_diff(
+                    &mut self.git.worker,
+                    &mut document.git.gutter,
+                    gutter_key,
+                    job,
+                );
             }
             if shown.contains(&index) && document.buffer.dirty() {
                 let key = (document.git.saved_generation, version);
@@ -332,10 +346,8 @@ impl App {
                         base: document.buffer.saved_text().cloned(),
                         text: document.buffer.text().clone(),
                     };
-                    match self.git.worker.submit(job) {
-                        Ok(()) => document.git.saved.requested = Some(key),
-                        Err(Unavailable) => unavailable = true,
-                    }
+                    unavailable |=
+                        !request_diff(&mut self.git.worker, &mut document.git.saved, key, job);
                 }
             }
         }
@@ -353,10 +365,8 @@ impl App {
                     base: Some(base),
                     text: document.buffer.text().clone(),
                 };
-                match self.git.worker.submit(job) {
-                    Ok(()) => document.git.pair.requested = Some(key),
-                    Err(Unavailable) => unavailable = true,
-                }
+                unavailable |=
+                    !request_diff(&mut self.git.worker, &mut document.git.pair, key, job);
             }
         }
         if unavailable {
@@ -401,6 +411,23 @@ impl App {
 }
 
 const GIT_UNAVAILABLE: &str = "Git worker is unavailable";
+
+/// Sends a diff job and records `key` as the one in flight for `slot`. Returns false when no
+/// worker thread can run.
+fn request_diff(
+    worker: &mut LazyWorker<Job, Output>,
+    slot: &mut DiffSlot,
+    key: Key,
+    job: Job,
+) -> bool {
+    match worker.submit(job) {
+        Ok(()) => {
+            slot.requested = Some(key);
+            true
+        }
+        Err(Unavailable) => false,
+    }
+}
 
 fn run_worker(jobs: mpsc::Receiver<Job>, results: mpsc::Sender<Output>) {
     while let Some(batch) = recv_batch(&jobs) {
@@ -571,16 +598,26 @@ mod tests {
         let mut buffer = Buffer::from_input("a\nb\nc\n");
         buffer.set_selections(vec![crate::buffer::Selection::cursor(0)]);
         let base = Rope::from_str("a\nb\nc\n");
-        let mut slot = DiffSlot::default();
-        slot.requested = Some((0, buffer.version()));
+        let mut slot = DiffSlot {
+            requested: Some((0, buffer.version())),
+            ..DiffSlot::default()
+        };
         let shown = LineDiff::exact(Some(&base), &Rope::from_str("a\nX\nc\n"));
         assert!(slot.accept((0, buffer.version()), shown));
-        assert_eq!(slot.diff().unwrap().change_at(1), Some(crate::diff::LineChange::Modified));
+        assert_eq!(
+            slot.diff().unwrap().change_at(1),
+            Some(crate::diff::LineChange::Modified)
+        );
 
         // Insert a line above; the modified line moves down by one.
-        let change = buffer.type_text("0\n", crate::buffer::Edit::Command, 10).unwrap();
+        let change = buffer
+            .type_text("0\n", crate::buffer::Edit::Command, 10)
+            .unwrap();
         slot.shift(&change, buffer.text());
         assert_eq!(slot.diff().unwrap().change_at(1), None);
-        assert_eq!(slot.diff().unwrap().change_at(2), Some(crate::diff::LineChange::Modified));
+        assert_eq!(
+            slot.diff().unwrap().change_at(2),
+            Some(crate::diff::LineChange::Modified)
+        );
     }
 }

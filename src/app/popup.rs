@@ -3,20 +3,211 @@
 //! messages), and acts on the outcomes.
 
 use super::grep::Status;
+use super::worker::{LazyWorker, Unavailable, recv_batch};
 use super::{App, buffer_label, lsp, resolve_path};
 use super::{commands, commands::Cmd, files};
 use crate::popup::{
     Answer, Body, Confirm, Finder, GotoInput, GotoTarget, Item, List, Outcome, Popup, Preview,
-    Prompt, PromptKind, Row, list::PreviewKey, list::RowsKey, list::rank, render::ListView,
+    Prompt, PromptKind, Row,
+    list::{PreviewKey, PreviewText, RowsKey, rank},
+    render::{ListView, PreviewView},
 };
 use crossterm::event::KeyEvent;
+use ropey::Rope;
 use std::{
     path::{Path, PathBuf},
     rc::Rc,
+    sync::mpsc,
 };
 
-/// Largest preview read, in bytes.
+/// Largest preview read of a whole file from the top, in bytes.
 const PREVIEW_LIMIT: usize = 32 * 1024;
+/// Lines kept on each side of a preview's target line. A pane is centered on the target, so
+/// this must cover half the pane's height.
+const PREVIEW_CONTEXT: usize = 256;
+/// Largest text kept around a target line, in bytes.
+const PREVIEW_WINDOW_LIMIT: usize = 1024 * 1024;
+/// Largest read to find a target line in a file, in bytes.
+const PREVIEW_SCAN_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// One file read for a preview: the file and the line to read around, if any.
+#[derive(Clone, PartialEq, Eq)]
+struct PreviewJob {
+    key: PreviewKey,
+    line: Option<usize>,
+}
+
+/// File previews of the popups. Reads run on a worker thread, so a preview is not ready on
+/// the frame that asks for it. `last` is the last read that finished, with the file it was
+/// read from, and `pending` is the read that is queued. The app keeps this in a `RefCell`,
+/// since rendering only has `&self`.
+#[derive(Default)]
+pub(super) struct FilePreviews {
+    /// Starts the read thread on the first read. A result is the job it was read for and the
+    /// text, or `None` for a binary or unreadable file.
+    worker: Option<LazyWorker<PreviewJob, (PreviewJob, Option<PreviewText>)>>,
+    last: Option<(PreviewKey, Option<Rc<PreviewText>>)>,
+    pending: Option<PreviewJob>,
+}
+
+impl FilePreviews {
+    /// The text of a file preview, without blocking. Returns the last read when it is of the
+    /// same file and covers the job's line, and `None` while the read of `job` is queued.
+    fn text(&mut self, job: PreviewJob) -> Option<Rc<PreviewText>> {
+        if let Some((key, text)) = &self.last
+            && *key == job.key
+            && text.as_ref().is_none_or(|text| text.covers(job.line))
+        {
+            return text.clone();
+        }
+        if self.pending.as_ref() == Some(&job) {
+            return None;
+        }
+        let worker = self
+            .worker
+            .get_or_insert_with(|| LazyWorker::new("preview", run_preview_reads));
+        match worker.submit(job.clone()) {
+            Ok(()) => {
+                self.pending = Some(job);
+                None
+            }
+            // No worker thread can run, so the read happens here.
+            Err(Unavailable) => {
+                let text = read_job(&job).map(Rc::new);
+                self.last = Some((job.key, text.clone()));
+                text
+            }
+        }
+    }
+
+    /// Takes the preview reads that finished. Returns whether one did.
+    fn poll(&mut self) -> bool {
+        let Some(worker) = &self.worker else {
+            return false;
+        };
+        let finished: Vec<(PreviewJob, Option<PreviewText>)> = worker.results.try_iter().collect();
+        if finished.is_empty() {
+            return false;
+        }
+        for (job, text) in finished {
+            if self.pending.as_ref() == Some(&job) {
+                self.pending = None;
+            }
+            self.last = Some((job.key, text.map(Rc::new)));
+        }
+        true
+    }
+
+    /// Whether a file preview read is queued.
+    fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
+/// Runs queued preview reads. Of a batch only the newest is read.
+fn run_preview_reads(
+    jobs: mpsc::Receiver<PreviewJob>,
+    results: mpsc::Sender<(PreviewJob, Option<PreviewText>)>,
+) {
+    while let Some(mut batch) = recv_batch(&jobs) {
+        let Some(job) = batch.pop() else {
+            continue;
+        };
+        let text = read_job(&job);
+        if results.send((job, text)).is_err() {
+            break;
+        }
+    }
+}
+
+/// The text of a file preview job. Buffers are never read from disk.
+fn read_job(job: &PreviewJob) -> Option<PreviewText> {
+    match &job.key {
+        PreviewKey::File { path, .. } => App::read_preview(path, job.line),
+        PreviewKey::Buffer { .. } => None,
+    }
+}
+
+/// The top of a file, up to `PREVIEW_LIMIT` bytes. Binary and non-UTF-8 files have no text.
+fn read_head(path: &Path, requested: Option<usize>) -> Option<PreviewText> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(PREVIEW_LIMIT as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text.to_owned(),
+        Err(error) if error.error_len().is_none() => {
+            String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned()
+        }
+        Err(_) => return None,
+    };
+    Some(PreviewText::new(text, 1, requested))
+}
+
+/// The lines around source line `target` of a file: `PREVIEW_CONTEXT` lines on each side. The
+/// scan reads at most `PREVIEW_SCAN_LIMIT` bytes, and the text holds at most
+/// `PREVIEW_WINDOW_LIMIT` bytes. The text may stop short of `target`, which the caller checks.
+/// `None` for a binary or non-UTF-8 file, or an unreadable one.
+fn read_window(path: &Path, target: usize) -> Option<PreviewText> {
+    use std::io::{BufRead, BufReader, Read};
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file.take(PREVIEW_SCAN_LIMIT));
+    let first = target.saturating_sub(PREVIEW_CONTEXT).max(1);
+    let last = target.saturating_add(PREVIEW_CONTEXT);
+    let mut text = String::new();
+    let mut number = 0;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf).ok()? == 0 {
+            break;
+        }
+        // The scan limit cut this line short, so it is not read.
+        if !buf.ends_with(b"\n") && reader.get_ref().limit() == 0 {
+            break;
+        }
+        number += 1;
+        if buf.contains(&0) {
+            return None;
+        }
+        if number < first {
+            continue;
+        }
+        if number > last || text.len() + buf.len() > PREVIEW_WINDOW_LIMIT {
+            break;
+        }
+        let line = std::str::from_utf8(&buf).ok()?;
+        text.push_str(line.trim_end_matches(['\n', '\r']));
+        text.push('\n');
+    }
+    Some(PreviewText::new(text, first, Some(target)))
+}
+
+/// The text of an open buffer around `line`, or from its top when there is no line or the
+/// line is past the end. The window is the same as a file's: `PREVIEW_CONTEXT` lines on each
+/// side of the line.
+fn buffer_preview(text: &Rope, line: Option<usize>) -> PreviewText {
+    let total = text.len_lines();
+    if let Some(target) = line
+        .map(|line| line.max(1))
+        .filter(|target| *target <= total)
+    {
+        let first = target.saturating_sub(PREVIEW_CONTEXT).max(1);
+        let end = (target + PREVIEW_CONTEXT).min(total);
+        let start = text.line_to_char(first - 1);
+        let end = text.line_to_char(end).min(start + PREVIEW_WINDOW_LIMIT);
+        let window = text.slice(start..end).to_string();
+        return PreviewText::new(window, first, Some(target));
+    }
+    let end = text.len_chars().min(PREVIEW_LIMIT);
+    PreviewText::new(text.slice(..end).to_string(), 1, line)
+}
 
 impl App {
     pub(super) fn menu(&mut self, list: List) {
@@ -128,23 +319,25 @@ impl App {
                 .and_then(|item| item.preview.as_ref()),
             _ => None,
         };
-        let has_previews =
-            matches!(&list.body, Body::Fixed(items) if items.iter().any(|item| item.preview.is_some()));
+        let has_previews = matches!(&list.body, Body::Fixed(items) if items.iter().any(|item| item.preview.is_some()));
         let wide = !list.corner && (finder || has_previews);
         let preview = if !wide {
             None
         } else {
             match &list.body {
-                Body::Finder(found) => rows
-                    .get(selected)
-                    .and_then(|row| self.finder_preview(list, found, row)),
+                Body::Finder(found) => rows.get(selected).and_then(|row| {
+                    let target = self.finder_target_line(goto, row);
+                    self.finder_preview(list, found, row, target)
+                        .map(|text| PreviewView { text, target })
+                }),
                 Body::Explorer(_) => rows
                     .get(selected)
                     .and_then(|row| row.path.as_ref())
-                    .and_then(|path| self.cached_preview(list, &Preview::Path(path.clone()))),
-                Body::Fixed(_) => {
-                    fixed_preview.and_then(|preview| self.cached_preview(list, preview))
-                }
+                    .and_then(|path| self.cached_preview(list, &Preview::Path(path.clone()), None))
+                    .map(|text| PreviewView { text, target: None }),
+                Body::Fixed(_) => fixed_preview
+                    .and_then(|preview| self.cached_preview(list, preview, None))
+                    .map(|text| PreviewView { text, target: None }),
                 _ => None,
             }
         };
@@ -157,6 +350,7 @@ impl App {
             empty,
             footer,
             preview,
+            preview_wrap: self.config.settings.finder.preview_wrap,
             finder,
             wide,
             corner: list.corner.then_some(56),
@@ -188,29 +382,47 @@ impl App {
     fn open_document(&self, preview: &Preview) -> Option<usize> {
         match preview {
             Preview::Buffer(index) => Some(*index),
-            Preview::Path(path) => self
-                .documents
-                .iter()
-                .position(|doc| doc.buffer.path.as_deref() == Some(path.as_path())),
+            Preview::Path(path) => self.document_index(path),
         }
     }
 
-    /// Text of a preview, kept on the list while its source does not change.
-    fn cached_preview(&self, list: &List, preview: &Preview) -> Option<Rc<str>> {
+    /// Text of a preview around `line`, or from the top when it is `None`. A file is read on
+    /// the preview worker, so this returns `None` until the read finishes. An open buffer is
+    /// read here, since its text is in memory, and kept on the list while the buffer does not
+    /// change.
+    fn cached_preview(
+        &self,
+        list: &List,
+        preview: &Preview,
+        line: Option<usize>,
+    ) -> Option<Rc<PreviewText>> {
         let key = self.preview_key(preview)?;
-        list.cached_preview(key, || self.load_preview(preview))
+        if matches!(key, PreviewKey::File { .. }) {
+            return self.previews.borrow_mut().text(PreviewJob { key, line });
+        }
+        list.cached_preview(key, line, || self.load_preview(preview, line))
     }
 
     /// Reads the text of a preview: an open buffer's text, or a file's text when it is text.
-    fn load_preview(&self, preview: &Preview) -> Option<String> {
+    fn load_preview(&self, preview: &Preview, line: Option<usize>) -> Option<PreviewText> {
         if let Some(index) = self.open_document(preview) {
             let text = self.documents.get(index)?.buffer.text();
-            return Some(text.slice(..text.len_chars().min(PREVIEW_LIMIT)).to_string());
+            return Some(buffer_preview(text, line));
         }
         let Preview::Path(path) = preview else {
             return None;
         };
-        Self::read_preview(path)
+        Self::read_preview(path, line)
+    }
+
+    /// The line a finder row's preview centers on: the match of a grep row, or the line typed
+    /// after a file in `file:LINE`.
+    fn finder_target_line(&self, goto: Option<GotoInput>, row: &Row) -> Option<usize> {
+        match goto? {
+            GotoInput::Line { line, .. } => Some(line),
+            GotoInput::Grep(_) => self.grep.matches.get(row.index).map(|found| found.line),
+            _ => None,
+        }
     }
 
     /// Rows of the finder, reused while the query, the hidden-files toggle, and the sources
@@ -267,9 +479,7 @@ impl App {
             _ => None,
         };
         let query = query.to_lowercase();
-        let exact_command = palette
-            .then(|| commands::find(query.trim()).ok())
-            .flatten();
+        let exact_command = palette.then(|| commands::find(query.trim()).ok()).flatten();
         let chars: Vec<char> = query.chars().collect();
         let exact_file = match goto {
             GotoInput::File(file) | GotoInput::Line { file, .. } => Some(file),
@@ -358,7 +568,13 @@ impl App {
     }
 
     /// The preview of a finder row. Grep rows carry their file path. Other rows index the targets.
-    fn finder_preview(&self, list: &List, finder: &Finder, row: &Row) -> Option<Rc<str>> {
+    fn finder_preview(
+        &self,
+        list: &List,
+        finder: &Finder,
+        row: &Row,
+        line: Option<usize>,
+    ) -> Option<Rc<PreviewText>> {
         let preview = match &row.path {
             Some(path) => Preview::Path(path.clone()),
             None => match finder.targets.get(row.index)? {
@@ -366,30 +582,28 @@ impl App {
                 GotoTarget::File(path, _) => Preview::Path(path.clone()),
             },
         };
-        self.cached_preview(list, &preview)
+        self.cached_preview(list, &preview, line)
     }
 
-    /// Reads a file for a preview. Binary files and unreadable files have no text.
-    fn read_preview(path: &Path) -> Option<String> {
+    /// Reads a file for a preview around `line`, or from the top. Binary files and unreadable
+    /// files have no text.
+    ///
+    /// A target line is read with `PREVIEW_CONTEXT` lines on each side of it. When the file
+    /// ends before the line, or the scan stops before it, the text is the top of the file. Its
+    /// `requested` line still names the target, so the caller does not read the file again.
+    fn read_preview(path: &Path, line: Option<usize>) -> Option<PreviewText> {
         if !path.is_file() {
             return None;
         }
-        use std::io::Read;
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)
-            .ok()?
-            .take(PREVIEW_LIMIT as u64)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.contains(&0) {
-            return None;
-        }
-        match std::str::from_utf8(&bytes) {
-            Ok(text) => Some(text.to_owned()),
-            Err(error) if error.error_len().is_none() => {
-                Some(String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned())
+        match line {
+            Some(line) => {
+                let line = line.max(1);
+                match read_window(path, line) {
+                    Some(text) if text.contains(line) => Some(text),
+                    _ => read_head(path, Some(line)),
+                }
             }
-            Err(_) => None,
+            None => read_head(path, None),
         }
     }
 
@@ -460,13 +674,73 @@ impl App {
         self.grep.error.as_deref()
     }
 
-    /// Whether a grep search is running.
+    /// Whether a background job of the goto palette is running: a grep, a workspace scan, or a
+    /// file preview read. The main loop polls often while one runs.
     pub fn grep_active(&self) -> bool {
-        self.grep.is_searching()
+        self.grep.is_searching() || self.workspace.scanning() || self.previews.borrow().pending()
     }
 
+    /// Takes the results of the goto palette's background jobs: grep hits, a finished workspace
+    /// scan, and a read preview. The main loop calls this on each tick. Returns whether anything
+    /// changed.
     pub fn poll_grep(&mut self) -> bool {
-        self.grep.poll()
+        let grep = self.grep.poll();
+        let workspace = self.poll_workspace_listing();
+        let preview = self.previews.get_mut().poll();
+        grep | workspace | preview
+    }
+
+    /// Applies a finished workspace scan to the open finder, so its file rows fill in. A grep
+    /// query searches the new files again. Returns whether the finder changed.
+    fn poll_workspace_listing(&mut self) -> bool {
+        if !self.workspace.poll() {
+            return false;
+        }
+        let Some(Popup::List(list)) = &self.popup else {
+            return false;
+        };
+        let Body::Finder(finder) = &list.body else {
+            return false;
+        };
+        if finder.root.is_none() {
+            return false;
+        }
+        let input = list.input.text().to_owned();
+        let (root, targets) = match self.goto_workspace() {
+            Ok(listing) => listing,
+            Err(error) => {
+                self.error(error);
+                return true;
+            }
+        };
+        // The list is rebuilt rather than updated in place. Its cached rows were built from the
+        // old targets, and a listing of the same size would not invalidate them. Input and
+        // selection carry over.
+        if let Some(Popup::List(list)) = self.popup.take() {
+            let List {
+                title,
+                body,
+                input: query,
+                selected,
+                corner,
+                ..
+            } = list;
+            let body = match body {
+                Body::Finder(mut finder) => {
+                    finder.root = Some(root);
+                    finder.targets = targets;
+                    self.search_for_finder(&finder, &input);
+                    Body::Finder(finder)
+                }
+                other => other,
+            };
+            let mut rebuilt = List::new(title, body);
+            rebuilt.input = query;
+            rebuilt.selected = selected;
+            rebuilt.corner = corner;
+            self.popup = Some(Popup::List(rebuilt));
+        }
+        true
     }
 
     /// The commands the keymap binds to `event` in a text input, such as a popup's query or
@@ -586,7 +860,7 @@ impl App {
         // `None` keeps the popup open without a message. `Some` runs the action's result.
         let result: Option<Result<(), String>> = match &mut list.body {
             Body::Completion(completion) => index.map(|index| {
-                self.apply_completion(completion, index);
+                self.accept_candidate(completion, index, true);
                 Ok(())
             }),
             Body::Explorer(explorer) => {
@@ -671,11 +945,10 @@ impl App {
             }
             GotoInput::Line { file, line, column } => self
                 .goto_target(root, targets, index, file, Some(line))
-                .map(|found| {
-                    if let Some(column) = column {
+                .inspect(|found| {
+                    if *found && let Some(column) = column {
                         self.jump_to_line_col(line, column);
                     }
-                    found
                 }),
         }
     }
@@ -810,7 +1083,10 @@ impl App {
                     Err(error) => self.error(error),
                 }
             }
-            GotoInput::File(_) | GotoInput::Regex(_) | GotoInput::Grep(_) | GotoInput::Line { .. }
+            GotoInput::File(_)
+            | GotoInput::Regex(_)
+            | GotoInput::Grep(_)
+            | GotoInput::Line { .. }
                 if finder.root.is_none() && !input.starts_with(':') =>
             {
                 self.load_workspace(finder);
@@ -879,5 +1155,103 @@ impl App {
             })
             .collect();
         self.choice("Diagnostics", items);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{App, PREVIEW_CONTEXT, buffer_preview};
+    use ropey::Rope;
+
+    /// A file of `count` lines, `line 1` to `line N`.
+    fn numbered_file(count: usize) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("numbers.txt");
+        let text: String = (1..=count).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(&path, text).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn a_target_line_is_read_with_context_on_both_sides() {
+        let (_dir, path) = numbered_file(1000);
+        let text = App::read_preview(&path, Some(500)).unwrap();
+        assert_eq!(text.first_line, 500 - PREVIEW_CONTEXT);
+        assert_eq!(text.lines, 2 * PREVIEW_CONTEXT + 1);
+        assert!(text.contains(500));
+        assert!(text.text.starts_with("line 244\n"));
+        assert!(text.text.contains("line 500\n"));
+        assert!(text.text.ends_with("line 756\n"));
+        assert!(text.covers(Some(500)));
+        assert!(text.covers(Some(756)));
+        assert!(!text.covers(Some(757)));
+        assert!(!text.covers(None));
+    }
+
+    #[test]
+    fn a_target_near_the_end_stops_at_the_last_line() {
+        let (_dir, path) = numbered_file(1000);
+        let text = App::read_preview(&path, Some(998)).unwrap();
+        assert_eq!(text.first_line, 998 - PREVIEW_CONTEXT);
+        assert_eq!(text.text.lines().last(), Some("line 1000"));
+        assert_eq!(text.lines, 1000 - (998 - PREVIEW_CONTEXT) + 1);
+    }
+
+    #[test]
+    fn a_target_near_the_start_starts_at_the_first_line() {
+        let (_dir, path) = numbered_file(1000);
+        let text = App::read_preview(&path, Some(3)).unwrap();
+        assert_eq!(text.first_line, 1);
+        assert!(text.text.starts_with("line 1\n"));
+    }
+
+    #[test]
+    fn a_target_past_the_end_falls_back_to_the_top() {
+        let (_dir, path) = numbered_file(10);
+        let text = App::read_preview(&path, Some(50)).unwrap();
+        assert_eq!(text.first_line, 1);
+        assert_eq!(text.lines, 10);
+        assert!(!text.contains(50));
+        // The text still covers the request, so the read is not repeated.
+        assert!(text.covers(Some(50)));
+    }
+
+    #[test]
+    fn a_preview_without_a_line_is_the_top_of_the_file() {
+        let (_dir, path) = numbered_file(1000);
+        let text = App::read_preview(&path, None).unwrap();
+        assert_eq!(text.first_line, 1);
+        assert!(text.text.starts_with("line 1\n"));
+        assert!(text.covers(None));
+        // The whole file fits in the head, so a line in it is covered, and one past it is not.
+        assert!(text.covers(Some(900)));
+        assert!(!text.covers(Some(5000)));
+    }
+
+    #[test]
+    fn binary_files_have_no_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("binary.bin");
+        std::fs::write(&path, b"line 1\n\0\n").unwrap();
+        assert!(App::read_preview(&path, Some(1)).is_none());
+        assert!(App::read_preview(&path, None).is_none());
+    }
+
+    #[test]
+    fn buffer_previews_center_on_the_line_like_files() {
+        let rope = Rope::from_str(
+            &(1..=1000)
+                .map(|n| format!("line {n}\n"))
+                .collect::<String>(),
+        );
+        let text = buffer_preview(&rope, Some(500));
+        assert_eq!(text.first_line, 500 - PREVIEW_CONTEXT);
+        assert!(text.contains(500));
+        assert!(text.text.starts_with("line 244\n"));
+        assert!(text.covers(Some(500)));
+
+        let top = buffer_preview(&rope, None);
+        assert_eq!(top.first_line, 1);
+        assert!(top.text.starts_with("line 1\n"));
     }
 }

@@ -184,9 +184,8 @@ impl Languages {
         mut user: BTreeMap<String, toml::Table>,
         base: &Path,
     ) -> Result<Self, String> {
-        let catalog: Catalog =
-            serde_json::from_str(include_str!("../../runtime/tree-sitter.json"))
-                .map_err(|error| format!("Default grammar catalog: {error}"))?;
+        let catalog: Catalog = serde_json::from_str(include_str!("../../runtime/tree-sitter.json"))
+            .map_err(|error| format!("Default grammar catalog: {error}"))?;
         let mut result = Self {
             helix: catalog.helix,
             grammars: BTreeMap::new(),
@@ -203,34 +202,7 @@ impl Languages {
         }
         for (name, settings) in grammars {
             validate_name(&name)?;
-            let old = result.grammars.remove(&name);
-            let git = settings
-                .git
-                .or_else(|| old.as_ref().map(|source| source.git.clone()))
-                .unwrap_or_default();
-            let old = old.filter(|source| source.git == git);
-            let rev = settings
-                .rev
-                .or_else(|| old.as_ref().map(|source| source.rev.clone()))
-                .unwrap_or_default();
-            let source = GrammarSource {
-                wasm: settings.wasm,
-                scm: settings.scm,
-                git,
-                rev,
-                subpath: settings
-                    .subpath
-                    .or_else(|| old.as_ref().and_then(|source| source.subpath.clone())),
-                symbol: settings
-                    .symbol
-                    .or_else(|| old.as_ref().and_then(|source| source.symbol.clone())),
-                highlights: settings
-                    .highlights
-                    .or_else(|| old.as_ref().and_then(|source| source.highlights.clone())),
-                query: settings
-                    .query
-                    .or_else(|| old.and_then(|source| source.query)),
-            };
+            let source = override_grammar(result.grammars.remove(&name), settings);
             validate_source(&name, &source)?;
             result.grammars.insert(name, source);
         }
@@ -275,7 +247,10 @@ impl Languages {
 
         let mut shared = toml::Value::Table(builtin.remove(DEFAULT_LANGUAGE).unwrap_or_default());
         if let Some(user_default) = default_user {
-            if let Some(key) = IDENTITY_KEYS.iter().find(|key| user_default.contains_key(**key)) {
+            if let Some(key) = IDENTITY_KEYS
+                .iter()
+                .find(|key| user_default.contains_key(**key))
+            {
                 return Err(format!(
                     "[languages.default] cannot set {key}; set it in [languages.NAME]"
                 ));
@@ -299,7 +274,7 @@ impl Languages {
             if let Some(table) = user.remove(&name) {
                 merge(&mut layered, toml::Value::Table(table));
             }
-            let options: LanguageOptions = layered
+            let mut options: LanguageOptions = layered
                 .try_into()
                 .map_err(|error| format!("Language {name}: {error}"))?;
             let editing = options.editing();
@@ -339,15 +314,12 @@ impl Languages {
                 ),
                 _ => catalog_lsp,
             };
-            rule.formatter = match options.formatter {
-                Some(mut formatter) => {
-                    formatter
-                        .set_config_base(base)
-                        .map_err(|error| format!("Language {name}: {error}"))?;
-                    Some(formatter)
-                }
-                None => None,
-            };
+            if let Some(formatter) = &mut options.formatter {
+                formatter
+                    .set_config_base(base)
+                    .map_err(|error| format!("Language {name}: {error}"))?;
+            }
+            rule.formatter = options.formatter;
             rule.editing = editing;
         }
         if let Some(name) = builtin.keys().next() {
@@ -433,7 +405,9 @@ impl Languages {
     }
 }
 
-fn injection_key(name: &str) -> String {
+/// Normalizes a language or grammar name for matching injections: ASCII alphanumerics only,
+/// lowercased.
+pub(super) fn injection_key(name: &str) -> String {
     name.chars()
         .filter(|character| character.is_ascii_alphanumeric())
         .flat_map(char::to_lowercase)
@@ -491,6 +465,39 @@ impl LanguageRule {
         prefix
             .max(suffix)
             .map(|length| (self.configured, 0, length))
+    }
+}
+
+/// Applies a `[grammars.NAME]` table over the catalog entry `old`. Fields the table leaves
+/// out keep their catalog values, except that a changed `git` drops the catalog revision and
+/// the catalog's other repository-specific fields.
+fn override_grammar(old: Option<GrammarSource>, settings: GrammarOverride) -> GrammarSource {
+    let git = settings
+        .git
+        .or_else(|| old.as_ref().map(|source| source.git.clone()))
+        .unwrap_or_default();
+    let old = old.filter(|source| source.git == git);
+    let rev = settings
+        .rev
+        .or_else(|| old.as_ref().map(|source| source.rev.clone()))
+        .unwrap_or_default();
+    GrammarSource {
+        wasm: settings.wasm,
+        scm: settings.scm,
+        git,
+        rev,
+        subpath: settings
+            .subpath
+            .or_else(|| old.as_ref().and_then(|source| source.subpath.clone())),
+        symbol: settings
+            .symbol
+            .or_else(|| old.as_ref().and_then(|source| source.symbol.clone())),
+        highlights: settings
+            .highlights
+            .or_else(|| old.as_ref().and_then(|source| source.highlights.clone())),
+        query: settings
+            .query
+            .or_else(|| old.and_then(|source| source.query)),
     }
 }
 
@@ -633,7 +640,11 @@ mod tests {
         assert!(!rust.indent.tabs);
         assert_eq!(rust.indent.width, 4);
         assert_eq!(rust.comment.as_deref(), Some("//"));
-        assert_eq!(rust.pairs.pairs().len(), 4, "Rust keeps lifetimes out of pairs");
+        assert_eq!(
+            rust.pairs.pairs().len(),
+            4,
+            "Rust keeps lifetimes out of pairs"
+        );
         let base = languages.base_editing();
         assert!(base.auto_pairs.is_some());
     }
@@ -665,10 +676,7 @@ mod tests {
         for path in ["file.rscript", "rust-file.c", "Rustfile"] {
             let rule = config.for_path(Path::new(path)).unwrap();
             assert_eq!(rule.grammar.as_deref(), Some("rust"));
-            assert_eq!(
-                rule.highlights.as_deref(),
-                Some(Path::new("./rust.scm"))
-            );
+            assert_eq!(rule.highlights.as_deref(), Some(Path::new("./rust.scm")));
         }
         assert!(config.for_path(Path::new("file.rs")).is_none());
     }

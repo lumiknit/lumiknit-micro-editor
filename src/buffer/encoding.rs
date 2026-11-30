@@ -2,7 +2,7 @@
 //! are only used when the user picks one; nothing is detected automatically.
 
 use encoding_rs::{
-    BIG5, Encoding, EUC_KR, GB18030, GBK, KOI8_R, SHIFT_JIS, UTF_8, UTF_16BE, UTF_16LE,
+    BIG5, EUC_KR, Encoding, GB18030, GBK, KOI8_R, SHIFT_JIS, UTF_8, UTF_16BE, UTF_16LE,
     WINDOWS_1252,
 };
 
@@ -140,7 +140,10 @@ mod tests {
         let encoding = plain(EUC_KR);
         let bytes = encode("안녕", encoding).unwrap();
         assert_eq!(bytes, [0xBE, 0xC8, 0xB3, 0xE7]);
-        assert_eq!(decode(&bytes, EUC_KR).unwrap(), ("안녕".to_owned(), encoding));
+        assert_eq!(
+            decode(&bytes, EUC_KR).unwrap(),
+            ("안녕".to_owned(), encoding)
+        );
     }
 
     #[test]

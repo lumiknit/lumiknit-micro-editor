@@ -4,8 +4,8 @@ use crate::{
     text::LineLayout,
     textobject,
     textutil::{
-        LineBreak, ceil_grapheme_boundary, column_at, each_line_break, is_indent,
-        line_content_len, line_content_end, next_grapheme_boundary, offset_at_column,
+        LineBreak, ceil_grapheme_boundary, column_at, display_width, each_line_break, is_indent,
+        line_content_end, line_content_len, next_grapheme_boundary, offset_at_column,
         prev_grapheme_boundary, splits_crlf, subword_left, subword_right, with_line_breaks,
         word_left, word_range, word_right,
     },
@@ -25,7 +25,7 @@ use std::{
 
 pub mod encoding;
 pub use encoding::TextEncoding;
-use encoding::{decode, encode, has_utf16_bom, is_utf16, is_utf8};
+use encoding::{decode, encode, has_utf16_bom, is_utf8, is_utf16};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection {
@@ -128,10 +128,11 @@ pub struct Buffer {
     goal_columns: Vec<usize>,
     goal_wrap: Option<usize>,
     /// Last `bracket_pair` result, keyed by (version, primary head, scan limit).
-    bracket_cache: Cell<Option<(BracketKey, Option<(usize, usize)>)>>,
+    bracket_cache: Cell<BracketCache>,
 }
 
-type BracketKey = (usize, usize, usize);
+/// (version, primary head, scan limit) and the pair found for them.
+type BracketCache = Option<((usize, usize, usize), Option<(usize, usize)>)>;
 
 struct PlannedEdit {
     range: Range<usize>,
@@ -173,7 +174,11 @@ impl Buffer {
 
     /// Opens `path` as text in `codec`. A missing file gives an empty UTF-8 buffer.
     pub fn load(path: Option<PathBuf>, codec: &'static Encoding) -> io::Result<Self> {
-        let loaded = path.as_deref().map(|path| read_file(path, codec)).transpose()?.flatten();
+        let loaded = path
+            .as_deref()
+            .map(|path| read_file(path, codec))
+            .transpose()?
+            .flatten();
         let (text, encoding, saved) = match loaded {
             Some((text, encoding)) => (text.clone(), encoding, Some(text)),
             None => (Rope::new(), TextEncoding::utf8(), None),
@@ -323,6 +328,36 @@ impl Buffer {
         Ok(buffer)
     }
 
+    /// Takes `fresh`, a buffer just read from the same file in the same encoding, as the new
+    /// state of this buffer. The part of the text that differs becomes one undoable edit, so
+    /// undo goes back to the old text, which is dirty. Selections move with the text. The
+    /// stamp and saved text become those of `fresh`, so the buffer is clean. Returns the
+    /// change, or `None` when the texts were already equal.
+    pub fn adopt_disk_text(&mut self, fresh: Buffer, undo_limit: usize) -> Option<ChangeSet> {
+        let Buffer {
+            text,
+            saved,
+            stamp,
+            crlf,
+            detected_indent,
+            ..
+        } = fresh;
+        let change = if self.text == text {
+            None
+        } else {
+            let (start, old_end, new_end) = changed_span(&self.text, &text);
+            let inserted = text.slice(start..new_end).to_string();
+            self.apply_format_edits(vec![(start..old_end, inserted)], undo_limit)
+        };
+        self.saved = saved;
+        self.stamp = stamp;
+        self.saved_revision = self.revision;
+        self.crlf = crlf;
+        self.detected_indent = detected_indent;
+        self.group = None;
+        change
+    }
+
     #[cfg(test)]
     fn disk_changed(&self) -> io::Result<bool> {
         match &self.path {
@@ -417,7 +452,7 @@ impl Buffer {
                 .into_iter()
                 .map(|range| self.text.slice(range).to_string())
                 .collect::<Vec<_>>()
-                .join(if self.crlf { "\r\n" } else { "\n" })
+                .join(self.eol())
         })
     }
 
@@ -443,7 +478,10 @@ impl Buffer {
             .zip(pieces)
             .map(|(index, piece)| {
                 let text = self.normalize_newlines(piece);
-                (Some(index), PlannedEdit::insert(self.selections[index].range(), &text))
+                (
+                    Some(index),
+                    PlannedEdit::insert(self.selections[index].range(), &text),
+                )
             })
             .collect();
         self.apply_plans(Edit::Command, undo_limit, edits, self.selections.clone())
@@ -635,7 +673,10 @@ impl Buffer {
             Direction::End => self.text.len_chars(),
             Direction::SmartLineStart => {
                 let start = self.text.line_to_char(line);
-                let content = self.text.line(line).slice(..line_content_len(self.text.line(line)));
+                let content = self
+                    .text
+                    .line(line)
+                    .slice(..line_content_len(self.text.line(line)));
                 let first = start
                     + content
                         .chars()
@@ -674,8 +715,13 @@ impl Buffer {
         })
     }
 
+    /// The line terminator this buffer writes for new line breaks.
+    fn eol(&self) -> &'static str {
+        if self.crlf { "\r\n" } else { "\n" }
+    }
+
     pub(crate) fn normalize_newlines(&self, text: &str) -> String {
-        with_line_breaks(text, if self.crlf { "\r\n" } else { "\n" })
+        with_line_breaks(text, self.eol())
     }
 
     pub fn type_character(&mut self, ch: char, undo_limit: usize) -> Option<ChangeSet> {
@@ -741,7 +787,7 @@ impl Buffer {
         undo_limit: usize,
         is_code: impl Fn(&Rope, usize) -> bool,
     ) -> Option<ChangeSet> {
-        let newline = if self.crlf { "\r\n" } else { "\n" };
+        let newline = self.eol();
         self.edit(Edit::Command, undo_limit, |buffer, selection| {
             let range = selection.range();
             if !buffer.editing.auto_indent {
@@ -801,7 +847,9 @@ impl Buffer {
         for selection in &self.selections {
             let range = selection.range();
             let first = self.text.char_to_line(range.start);
-            let last = self.text.char_to_line(range.end - usize::from(!range.is_empty()));
+            let last = self
+                .text
+                .char_to_line(range.end - usize::from(!range.is_empty()));
             lines.extend(first..=last);
         }
         lines
@@ -911,17 +959,20 @@ impl Buffer {
             return None;
         }
         let text = &self.text;
-        let rest_of = |line: usize, indent: usize| text.line(line).slice(indent..).to_string();
-        let all_commented = targets
-            .iter()
-            .all(|&(line, indent)| rest_of(line, indent).starts_with(token));
+        let rest_of = |line: usize, indent: usize| text.line(line).slice(indent..);
+        let token_chars = token.chars().count();
+        let all_commented = targets.iter().all(|&(line, indent)| {
+            rest_of(line, indent)
+                .chars()
+                .take(token_chars)
+                .eq(token.chars())
+        });
         let mut edits = Vec::with_capacity(targets.len());
         if all_commented {
             for &(line, indent) in &targets {
                 let start = text.line_to_char(line) + indent;
-                let rest = rest_of(line, indent);
-                let mut len = token.chars().count();
-                if rest[token.len()..].starts_with(' ') {
+                let mut len = token_chars;
+                if rest_of(line, indent).chars().nth(token_chars) == Some(' ') {
                     len += 1;
                 }
                 edits.push((start..start + len, String::new()));
@@ -943,6 +994,7 @@ impl Buffer {
         close: &str,
         undo_limit: usize,
     ) -> Option<ChangeSet> {
+        let (open, close) = (open.trim(), close.trim());
         let ranges: Vec<Range<usize>> = if self.has_selection() {
             Selection::ranges(&self.selections)
         } else {
@@ -958,29 +1010,26 @@ impl Buffer {
         let mut edits = Vec::with_capacity(ranges.len() * 2);
         for range in ranges {
             let text = self.text.slice(range.clone()).to_string();
-            let open_len = open.chars().count();
-            let close_len = close.chars().count();
-            let wrapped = text.len() >= open.len() + close.len()
-                && text.starts_with(open)
-                && text.ends_with(close);
-            if wrapped {
-                // Also remove the single space that a wrap adds after the opener and before the closer.
-                let mut open_remove = open_len;
-                if text[open.len()..].starts_with(' ') {
-                    open_remove += 1;
-                }
-                let mut close_remove = close_len;
-                if text[..text.len() - close.len()].ends_with(' ') {
-                    close_remove += 1;
-                }
-                if open_remove + close_remove <= range.len() {
+            // Unwrapping also removes the single space that a wrap adds inside the delimiters.
+            let unwrapped = text
+                .strip_prefix(open)
+                .and_then(|rest| rest.strip_suffix(close))
+                .map(|inner| {
+                    (
+                        open.chars().count() + usize::from(inner.starts_with(' ')),
+                        close.chars().count() + usize::from(inner.ends_with(' ')),
+                    )
+                });
+            match unwrapped {
+                Some((open_remove, close_remove)) if open_remove + close_remove <= range.len() => {
                     edits.push((range.start..range.start + open_remove, String::new()));
                     edits.push((range.end - close_remove..range.end, String::new()));
-                    continue;
+                }
+                _ => {
+                    edits.push((range.start..range.start, format!("{open} ")));
+                    edits.push((range.end..range.end, format!(" {close}")));
                 }
             }
-            edits.push((range.start..range.start, format!("{open} ")));
-            edits.push((range.end..range.end, format!(" {close}")));
         }
         self.apply_format_edits(edits, undo_limit)
     }
@@ -1088,7 +1137,7 @@ impl Buffer {
                 continue;
             }
             let old = text.slice(..leading).to_string();
-            let width = visual_width(&old, from.width);
+            let width = display_width(&old, from.width);
             let replacement = reindent_leading(width, from.width, to);
             if replacement != old {
                 let start = self.text.line_to_char(line);
@@ -1112,8 +1161,8 @@ impl Buffer {
         let mut edits: Vec<(Range<usize>, String)> = Vec::new();
         if self.editing.trim_trailing_whitespace {
             for line in 0..self.text.len_lines() {
-                let content_end = self.text.line_to_char(line)
-                    + line_content_len(self.text.line(line));
+                let content_end =
+                    self.text.line_to_char(line) + line_content_len(self.text.line(line));
                 // Count the blanks before the line break, scanning backwards.
                 let mut chars = self.text.chars_at(content_end);
                 let mut blanks = 0;
@@ -1132,7 +1181,7 @@ impl Buffer {
                 _ => len,
             };
             if end > 0 && self.text.char(end - 1) != '\n' {
-                let eol = if self.crlf { "\r\n" } else { "\n" };
+                let eol = self.eol();
                 match edits.last_mut() {
                     Some((range, value)) if range.end == len => *value = eol.to_owned(),
                     _ => edits.push((len..len, eol.to_owned())),
@@ -1477,7 +1526,8 @@ impl Buffer {
                 let stop = if head < end {
                     end
                 } else {
-                    self.text.line_to_char((line + 1).min(self.text.len_lines()))
+                    self.text
+                        .line_to_char((line + 1).min(self.text.len_lines()))
                 };
                 self.text.slice(head..stop).to_string()
             })
@@ -1490,8 +1540,6 @@ impl Buffer {
         self.bracket_pair(usize::MAX).map(|(_, partner)| partner)
     }
 
-    /// The bracket at or before the primary cursor and its partner, as char offsets. The
-    /// search looks at most `limit` characters away from the bracket in either direction.
     /// `bracket_pair`, remembered until the text or the primary head changes. The renderer
     /// asks on every frame, so the scan does not repeat for each pane and frame.
     pub fn cached_bracket_pair(&self, limit: usize) -> Option<(usize, usize)> {
@@ -1506,6 +1554,8 @@ impl Buffer {
         found
     }
 
+    /// The bracket at or before the primary cursor and its partner, as char offsets. The
+    /// search looks at most `limit` characters away from the bracket in either direction.
     pub fn bracket_pair(&self, limit: usize) -> Option<(usize, usize)> {
         let head = self.selections[0].head;
         let text = &self.text;
@@ -1805,6 +1855,22 @@ impl Buffer {
     }
 }
 
+/// The part where `old` and `new` differ, as `(start, old_end, new_end)` in chars. The common
+/// prefix and suffix are left out. `start` is the same in both texts.
+fn changed_span(old: &Rope, new: &Rope) -> (usize, usize, usize) {
+    let prefix = old
+        .chars()
+        .zip(new.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (old_len, new_len) = (old.len_chars(), new.len_chars());
+    let max_suffix = old_len.min(new_len) - prefix;
+    let suffix = (0..max_suffix)
+        .take_while(|&i| old.char(old_len - 1 - i) == new.char(new_len - 1 - i))
+        .count();
+    (prefix, old_len - suffix, new_len - suffix)
+}
+
 /// Starts of the occurrences of `needle` that lie inside `from..to`, in order. Like a string
 /// search, an occurrence that starts inside an earlier one is skipped.
 fn occurrence_starts<'a>(
@@ -1981,10 +2047,7 @@ fn resolve_link(path: &Path) -> io::Result<PathBuf> {
                 current = if link.is_absolute() {
                     link
                 } else {
-                    current
-                        .parent()
-                        .unwrap_or(Path::new("."))
-                        .join(link)
+                    current.parent().unwrap_or(Path::new(".")).join(link)
                 };
             }
             _ => return Ok(current),
@@ -2018,7 +2081,10 @@ fn write_file(target: &Path, bytes: &[u8], replace: bool, atomic: bool) -> io::R
         && !is_hard_linked(&metadata)
         && let Ok(staged) = stage(target, bytes, &metadata)
     {
-        return staged.persist(target).map(|_| ()).map_err(|error| error.error);
+        return staged
+            .persist(target)
+            .map(|_| ())
+            .map_err(|error| error.error);
     }
     write_in_place(target, bytes)
 }
@@ -2055,7 +2121,11 @@ fn write_new(target: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
 
 /// Writes `bytes` to a temporary file beside `target`, with the permissions and owner of the
 /// existing file `metadata`. An error means the file cannot be replaced by a rename.
-fn stage(target: &Path, bytes: &[u8], metadata: &fs::Metadata) -> io::Result<tempfile::NamedTempFile> {
+fn stage(
+    target: &Path,
+    bytes: &[u8],
+    metadata: &fs::Metadata,
+) -> io::Result<tempfile::NamedTempFile> {
     let parent = target.parent().unwrap_or(Path::new("."));
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.as_file_mut().write_all(bytes)?;
@@ -2103,20 +2173,10 @@ fn keep_owner(_: &Path, _: &fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 
-/// Visual width of leading whitespace, where a tab advances to the next multiple of `tab`.
-fn visual_width(leading: &str, tab: usize) -> usize {
-    leading.chars().fold(0, |width, ch| {
-        if ch == '\t' {
-            width + tab - width % tab
-        } else {
-            width + 1
-        }
-    })
-}
-
 /// Leading whitespace for a visual `width` in the indent `to`. Whole levels of `from_width`
 /// become indent units of `to`, and the remainder is spaces.
 fn reindent_leading(width: usize, from_width: usize, to: Indentation) -> String {
+    let from_width = from_width.max(1);
     let level = width / from_width;
     let remainder = width % from_width;
     if to.tabs {
@@ -2177,6 +2237,76 @@ mod tests {
             apply_batch(&mut text, batch);
         }
         text
+    }
+
+    #[test]
+    fn adopt_disk_text_is_one_clean_undoable_edit_that_keeps_cursors() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_owned();
+        std::fs::write(&path, "alpha\nbeta\ngamma\n").unwrap();
+        let mut buffer = Buffer::new(Some(path.clone())).unwrap();
+        buffer.set_selections(vec![Selection::cursor(2)]);
+
+        std::fs::write(&path, "alpha\nbeta\ngamma\nomega\n").unwrap();
+        assert_eq!(buffer.disk_state(), DiskState::Changed);
+        let fresh = Buffer::new(Some(path)).unwrap();
+        let change = buffer.adopt_disk_text(fresh, 10).unwrap();
+
+        assert_eq!(buffer.text().to_string(), "alpha\nbeta\ngamma\nomega\n");
+        assert_eq!(change.batches.len(), 1);
+        assert_eq!(buffer.selections(), [Selection::cursor(2)]);
+        assert!(!buffer.dirty());
+        assert_eq!(buffer.disk_state(), DiskState::Unchanged);
+
+        // Undo goes back to the old text, which no longer matches the file, so it is dirty.
+        buffer.history(false).unwrap();
+        assert_eq!(buffer.text().to_string(), "alpha\nbeta\ngamma\n");
+        assert!(buffer.dirty());
+        buffer.history(true).unwrap();
+        assert_eq!(buffer.text().to_string(), "alpha\nbeta\ngamma\nomega\n");
+        assert!(!buffer.dirty());
+    }
+
+    #[test]
+    fn adopt_disk_text_replaces_only_the_changed_middle() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_owned();
+        std::fs::write(&path, "alpha\nbeta\ngamma\n").unwrap();
+        let mut buffer = Buffer::new(Some(path.clone())).unwrap();
+        buffer.set_selections(vec![Selection::cursor(1), Selection::cursor(15)]);
+
+        std::fs::write(&path, "alpha\nBETA\ngamma\n").unwrap();
+        let fresh = Buffer::new(Some(path)).unwrap();
+        let change = buffer.adopt_disk_text(fresh, 10).unwrap();
+
+        assert_eq!(buffer.text().to_string(), "alpha\nBETA\ngamma\n");
+        assert_eq!(replay(&change).to_string(), "alpha\nBETA\ngamma\n");
+        assert_eq!(
+            buffer.selections(),
+            [Selection::cursor(1), Selection::cursor(15)]
+        );
+        assert!(!buffer.dirty());
+    }
+
+    #[test]
+    fn adopt_disk_text_with_equal_text_only_refreshes_the_saved_state() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_owned();
+        std::fs::write(&path, "alpha\n").unwrap();
+        let mut buffer = Buffer::new(Some(path.clone())).unwrap();
+        buffer.set_selections(vec![Selection::cursor(5)]);
+        buffer.type_character('x', 10).unwrap();
+        assert!(buffer.dirty());
+
+        // The file now holds exactly what the buffer has, so nothing is edited.
+        std::fs::write(&path, "alphax\n").unwrap();
+        let fresh = Buffer::new(Some(path)).unwrap();
+        assert!(buffer.adopt_disk_text(fresh, 10).is_none());
+
+        assert_eq!(buffer.text().to_string(), "alphax\n");
+        assert_eq!(buffer.selections(), [Selection::cursor(6)]);
+        assert!(!buffer.dirty());
+        assert_eq!(buffer.disk_state(), DiskState::Unchanged);
     }
 
     #[test]
@@ -2500,14 +2630,20 @@ mod tests {
         assert_eq!(buffer.disk_state(), DiskState::Unchanged);
         fs::remove_file(&path).unwrap();
         assert_eq!(buffer.disk_state(), DiskState::Deleted);
-        assert_eq!(Buffer::new(None).unwrap().disk_state(), DiskState::Unchanged);
+        assert_eq!(
+            Buffer::new(None).unwrap().disk_state(),
+            DiskState::Unchanged
+        );
     }
 
     #[test]
     fn copied_pieces_go_one_per_cursor_in_position_order_as_one_undo_step() {
         let mut buffer = buffer_with("one two three");
         buffer.set_selections(vec![
-            Selection { anchor: 8, head: 13 },
+            Selection {
+                anchor: 8,
+                head: 13,
+            },
             Selection { anchor: 0, head: 3 },
         ]);
         assert_eq!(
@@ -2552,7 +2688,10 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         let error = Buffer::new(Some(latin)).err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(Buffer::new(Some(text)).unwrap().text().to_string(), "héllo\n");
+        assert_eq!(
+            Buffer::new(Some(text)).unwrap().text().to_string(),
+            "héllo\n"
+        );
     }
 
     #[test]
@@ -2612,7 +2751,10 @@ mod tests {
     fn reindent_turns_spaces_into_tabs_and_keeps_the_remainder_as_spaces() {
         // The default indent is four spaces.
         let mut buffer = buffer_with("def:\n    if x:\n        y\n  z\n     w\n");
-        let tabs = Indentation { tabs: true, width: 4 };
+        let tabs = Indentation {
+            tabs: true,
+            width: 4,
+        };
         buffer.reindent(tabs, 10).unwrap();
         assert_eq!(
             buffer.text().to_string(),
@@ -2630,12 +2772,31 @@ mod tests {
     #[test]
     fn reindent_changes_width_and_converts_tabs_by_visual_width() {
         let mut buffer = buffer_with("a\n    b\n        c\n");
-        buffer.reindent(Indentation { tabs: false, width: 2 }, 0).unwrap();
+        buffer
+            .reindent(
+                Indentation {
+                    tabs: false,
+                    width: 2,
+                },
+                0,
+            )
+            .unwrap();
         assert_eq!(buffer.text().to_string(), "a\n  b\n    c\n");
 
         let mut buffer = buffer_with("\t\tx\n\t x\n");
-        buffer.set_indentation(Indentation { tabs: true, width: 4 });
-        buffer.reindent(Indentation { tabs: false, width: 2 }, 0).unwrap();
+        buffer.set_indentation(Indentation {
+            tabs: true,
+            width: 4,
+        });
+        buffer
+            .reindent(
+                Indentation {
+                    tabs: false,
+                    width: 2,
+                },
+                0,
+            )
+            .unwrap();
         // A tab at column 1 of four is four cells, so the second line is five cells deep.
         assert_eq!(buffer.text().to_string(), "    x\n   x\n");
         assert!(!buffer.indentation().tabs);
@@ -2649,7 +2810,10 @@ mod tests {
         assert_eq!(buffer.text().to_string(), "(ab) (cd)");
         assert_eq!(
             buffer.selections(),
-            [Selection { anchor: 1, head: 3 }, Selection { anchor: 6, head: 8 }]
+            [
+                Selection { anchor: 1, head: 3 },
+                Selection { anchor: 6, head: 8 }
+            ]
         );
         buffer.history(false).unwrap();
         assert_eq!(buffer.text().to_string(), "ab cd");
@@ -2703,7 +2867,10 @@ mod tests {
         buffer.toggle_comment(10).unwrap();
         assert_eq!(buffer.text().to_string(), "  // a\n\n  //   b\n");
         // Every non-blank line is commented now, so the same selection uncomments.
-        buffer.set_selections(vec![Selection { anchor: 0, head: 13 }]);
+        buffer.set_selections(vec![Selection {
+            anchor: 0,
+            head: 13,
+        }]);
         buffer.toggle_comment(10).unwrap();
         assert_eq!(buffer.text().to_string(), "  a\n\n    b\n");
         // Each toggle is one undo step.
@@ -2763,7 +2930,10 @@ mod tests {
         buffer.set_selections(vec![Selection { anchor: 0, head: 8 }]);
         buffer.toggle_comment(10).unwrap();
         assert_eq!(buffer.text().to_string(), "<!-- <p>x</p> -->\n");
-        buffer.set_selections(vec![Selection { anchor: 0, head: 17 }]);
+        buffer.set_selections(vec![Selection {
+            anchor: 0,
+            head: 17,
+        }]);
         buffer.toggle_comment(10).unwrap();
         assert_eq!(buffer.text().to_string(), "<p>x</p>\n");
 
@@ -2994,7 +3164,10 @@ mod tests {
         buffer.set_selections(vec![Selection::cursor(2)]);
         buffer.type_text("!", Edit::Command, 10);
         buffer.save(path.clone(), true, true).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), [0xFF, 0xFE, b'h', 0, b'i', 0, b'!', 0, b'\n', 0]);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            [0xFF, 0xFE, b'h', 0, b'i', 0, b'!', 0, b'\n', 0]
+        );
     }
 
     #[test]
@@ -3032,7 +3205,12 @@ mod tests {
         buffer.type_text("new ", Edit::Command, 10);
         buffer.save(link.clone(), true, true).unwrap();
 
-        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(fs::read_to_string(&target).unwrap(), "new old\n");
         assert_eq!(buffer.path.as_deref(), Some(link.as_path()));
     }
@@ -3053,7 +3231,10 @@ mod tests {
 
         assert_eq!(fs::read_to_string(&other).unwrap(), "new old\n");
         assert_eq!(fs::metadata(&path).unwrap().nlink(), 2);
-        assert_eq!(fs::metadata(&path).unwrap().ino(), fs::metadata(&other).unwrap().ino());
+        assert_eq!(
+            fs::metadata(&path).unwrap().ino(),
+            fs::metadata(&other).unwrap().ino()
+        );
     }
 
     #[cfg(unix)]
@@ -3123,7 +3304,12 @@ mod tests {
         buffer.type_text("new ", Edit::Command, 10);
         buffer.save(link.clone(), true, false).unwrap();
 
-        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(fs::read_to_string(&target).unwrap(), "new old\n");
     }
 }

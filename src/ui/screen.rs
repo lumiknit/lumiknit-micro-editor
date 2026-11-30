@@ -23,6 +23,12 @@ pub(crate) enum Style {
     Themed(TextStyle),
 }
 
+impl From<TextStyle> for Style {
+    fn from(style: TextStyle) -> Self {
+        Style::Themed(style)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Span {
     style: Style,
@@ -88,7 +94,7 @@ impl Row {
         style: Style,
     ) -> usize {
         if let Some(right) = right.filter(|right| !right.is_empty()) {
-            let cells = unicode_width::UnicodeWidthStr::width(right);
+            let cells = right.width();
             if left.is_empty() && cells > width {
                 return self.fill(right, width, style);
             }
@@ -143,7 +149,7 @@ impl Row {
             self.spaces(cells, style);
         } else if glyph.chars().any(char::is_control) {
             self.push("�", cells, style);
-        } else if unicode_width::UnicodeWidthStr::width(glyph) == 0 {
+        } else if glyph.width() == 0 {
             self.push("◌", cells, style);
         } else {
             self.push(glyph, cells, style);

@@ -8,6 +8,14 @@ use crate::{
     textutil::word_range,
 };
 
+/// Shows `message` once a request is sent, or the reason it was not sent as a warning.
+fn report_sent(app: &mut App, sent: Result<(), String>, message: &str) {
+    match sent {
+        Ok(()) => app.info(message),
+        Err(error) => app.warning(error),
+    }
+}
+
 /// Sends a request for the primary cursor. `message` shows once the request is sent.
 fn at_cursor(
     app: &mut App,
@@ -17,10 +25,8 @@ fn at_cursor(
     let path = app.require_path()?;
     let buffer = &app.documents[app.active_document()].buffer;
     let head = buffer.selections()[0].head;
-    match request(&mut app.lsp, &path, head, buffer.text()) {
-        Ok(()) => app.info(message),
-        Err(error) => app.warning(error),
-    }
+    let sent = request(&mut app.lsp, &path, head, buffer.text());
+    report_sent(app, sent, message);
     Ok(())
 }
 
@@ -29,6 +35,32 @@ fn jump_at_cursor(app: &mut App, kind: Jump, message: &str) -> Result<(), String
     at_cursor(app, message, |lsp, path, head, text| {
         lsp.jump(kind, path, head, text)
     })
+}
+
+/// Moves the primary cursor to the next or previous diagnostic, wrapping around, and
+/// shows its message in the notices.
+fn jump_diagnostic(app: &mut App, forward: bool) -> Result<(), String> {
+    let Some(items) = app.diagnostics() else {
+        app.info("No diagnostics for this buffer");
+        return Ok(());
+    };
+    let head = app.buffer().selections()[0].head;
+    let Some(index) = items.step(head, forward) else {
+        return Ok(());
+    };
+    let all = items.as_slice();
+    let diagnostic = &all[index];
+    let summary = diagnostic.message.lines().next().unwrap_or_default();
+    let notice = format!(
+        "{}/{} {}: {summary}",
+        index + 1,
+        all.len(),
+        diagnostic.severity.label()
+    );
+    let start = diagnostic.range.start;
+    app.set_cursor(start);
+    app.info(notice);
+    Ok(())
 }
 
 pub const COMMANDS: &[Def] = &[
@@ -58,6 +90,21 @@ pub const COMMANDS: &[Def] = &[
         ..PLAIN
     },
     Def {
+        id: "lsp:signature_help",
+        run: |app| at_cursor(app, "Requesting signature help…", Lsp::signature_help),
+        ..PLAIN
+    },
+    Def {
+        id: "lsp:next_diagnostic",
+        run: |app| jump_diagnostic(app, true),
+        ..PLAIN
+    },
+    Def {
+        id: "lsp:prev_diagnostic",
+        run: |app| jump_diagnostic(app, false),
+        ..PLAIN
+    },
+    Def {
         id: "lsp:references",
         run: |app| at_cursor(app, "Finding references…", Lsp::references),
         ..PLAIN
@@ -70,7 +117,8 @@ pub const COMMANDS: &[Def] = &[
             app.require_path()?;
             let buffer = app.buffer();
             let range = word_range(buffer.text(), buffer.selections()[0].head);
-            let input = crate::popup::LineInput::from(buffer.text().slice(range).to_string().as_str());
+            let input =
+                crate::popup::LineInput::from(buffer.text().slice(range).to_string().as_str());
             app.popup = Some(Popup::Prompt(Prompt {
                 kind: PromptKind::Rename,
                 input,
@@ -91,13 +139,10 @@ pub const COMMANDS: &[Def] = &[
                 .map(|items| items.overlapping(range.clone()).cloned().collect())
                 .unwrap_or_default();
             let buffer = &app.documents[app.active_document()].buffer;
-            match app
+            let sent = app
                 .lsp
-                .code_actions(&path, range, buffer.text(), &diagnostics)
-            {
-                Ok(()) => app.info("Requesting code actions…"),
-                Err(error) => app.warning(error),
-            }
+                .code_actions(&path, range, buffer.text(), &diagnostics);
+            report_sent(app, sent, "Requesting code actions…");
             Ok(())
         },
         ..PLAIN
@@ -109,10 +154,8 @@ pub const COMMANDS: &[Def] = &[
             // The symbol list is the `@` palette, which the server fills in.
             app.goto_palette("@")?;
             let path = app.require_path()?;
-            match app.lsp.document_symbols(&path) {
-                Ok(()) => app.info("Loading document symbols…"),
-                Err(error) => app.warning(error),
-            }
+            let sent = app.lsp.document_symbols(&path);
+            report_sent(app, sent, "Loading document symbols…");
             Ok(())
         },
         ..PLAIN

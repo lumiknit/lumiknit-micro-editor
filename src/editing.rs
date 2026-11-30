@@ -64,8 +64,7 @@ impl<'de> Deserialize<'de> for AutoPairs {
         let mut pairs = Vec::new();
         for entry in entries {
             let mut chars = entry.chars();
-            let (Some(open), Some(close), None) = (chars.next(), chars.next(), chars.next())
-            else {
+            let (Some(open), Some(close), None) = (chars.next(), chars.next(), chars.next()) else {
                 return Err(serde::de::Error::custom(
                     "auto_pairs entries must contain exactly two characters",
                 ));

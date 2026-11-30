@@ -63,28 +63,20 @@ impl MouseSelection {
 impl App {
     pub fn mouse(&mut self, event: MouseEvent, hit: Option<Hit>) {
         let left = event.kind == MouseEventKind::Down(MouseButton::Left);
-        if self.completing()
-            && (left
-                || matches!(
-                    event.kind,
-                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                ))
-            && !hit
-                .as_ref()
-                .is_some_and(|hit| matches!(hit.target, HitTarget::Popup(_)))
-        {
+        let scroll = matches!(
+            event.kind,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        );
+        let on_popup = hit
+            .as_ref()
+            .is_some_and(|hit| matches!(hit.target, HitTarget::Popup(_)));
+        if self.completing() && (left || scroll) && !on_popup {
             // A previewed candidate stays in the buffer.
             self.dismiss_completion();
             self.popup = None;
         }
         if self.popup.is_some() {
-            if matches!(
-                event.kind,
-                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-            ) && hit
-                .as_ref()
-                .is_some_and(|hit| matches!(hit.target, HitTarget::Popup(_)))
-            {
+            if scroll && on_popup {
                 self.scroll_popup(
                     event.kind == MouseEventKind::ScrollUp,
                     self.config.settings.ui.mouse.scroll_lines,
@@ -121,10 +113,7 @@ impl App {
         let Some(Hit { pane, target }) = hit else {
             return;
         };
-        if matches!(
-            event.kind,
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-        ) {
+        if scroll {
             self.click = None;
             self.drag = None;
             let lines = self.config.settings.ui.mouse.scroll_lines;

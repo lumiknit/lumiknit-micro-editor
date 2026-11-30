@@ -580,12 +580,10 @@ mod tests {
         buffer.type_text(&"x\n".repeat(120), Edit::Command, 1000);
         buffer.move_to_line(95);
         let mut view = View::default();
-        let absolute =
-            Viewport::build(&buffer, &mut view, 30, 10, &view_options(), 0, None);
+        let absolute = Viewport::build(&buffer, &mut view, 30, 10, &view_options(), 0, None);
         assert_eq!(absolute.number_width, 3);
         buffer.move_to_line(100);
-        let absolute =
-            Viewport::build(&buffer, &mut view, 30, 10, &view_options(), 0, None);
+        let absolute = Viewport::build(&buffer, &mut view, 30, 10, &view_options(), 0, None);
         assert_eq!(absolute.number_width, 3);
         assert_eq!(absolute.rows.last().unwrap().index.line, 99);
 

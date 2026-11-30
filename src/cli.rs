@@ -90,7 +90,11 @@ impl Cli {
         }
         if self.home_dir {
             let home = paths::home()?;
-            let note = if home.exists() { "" } else { " (does not exist yet)" };
+            let note = if home.exists() {
+                ""
+            } else {
+                " (does not exist yet)"
+            };
             println!("{}{note}", home.display());
             return Ok(());
         }
@@ -99,7 +103,12 @@ impl Cli {
         }
         if let Some(name) = self.language {
             let text = language_defaults(&name)?;
-            return emit(&format!("Language {name}"), &format!("{name}.toml"), text, self.print);
+            return emit(
+                &format!("Language {name}"),
+                &format!("{name}.toml"),
+                text,
+                self.print,
+            );
         }
         // Embedded runtime files are passed through as they are.
         let (title, file_name, text): (&str, &str, String) = if self.commands {
@@ -107,15 +116,31 @@ impl Cli {
         } else if self.keys {
             ("Key bindings", "keys.tsv", key_report()?)
         } else if self.config {
-            ("Default config", "default-config.toml", include_str!("../runtime/default-config.toml").into())
+            (
+                "Default config",
+                "default-config.toml",
+                include_str!("../runtime/default-config.toml").into(),
+            )
         } else if self.theme {
-            ("Default theme", "theme.toml", include_str!("../runtime/theme.toml").into())
+            (
+                "Default theme",
+                "theme.toml",
+                include_str!("../runtime/theme.toml").into(),
+            )
         } else if self.themes {
             ("Themes", "themes.tsv", themes_report()?)
         } else if let Some(target) = self.languages {
-            ("Language health", "languages.tsv", language_health(target.as_deref())?)
+            (
+                "Language health",
+                "languages.tsv",
+                language_health(target.as_deref())?,
+            )
         } else if self.guide {
-            ("Guide", "guide.md", include_str!("../runtime/guide.md").into())
+            (
+                "Guide",
+                "guide.md",
+                include_str!("../runtime/guide.md").into(),
+            )
         } else if self.tree_sitter_list {
             ("Tree-sitter grammars", "grammars.tsv", grammar_report()?)
         } else {
@@ -301,7 +326,11 @@ fn with_selection(plain: &str, selected: &str, fallback: &str) -> String {
     if plain == selected {
         return plain.to_owned();
     }
-    let selected = if selected.is_empty() { fallback } else { selected };
+    let selected = if selected.is_empty() {
+        fallback
+    } else {
+        selected
+    };
     if plain.is_empty() {
         format!("(selection: {selected})")
     } else {
@@ -314,9 +343,15 @@ fn with_selection(plain: &str, selected: &str, fallback: &str) -> String {
 fn bound_keys(bindings: &Bindings, command: Cmd, selection: bool) -> String {
     let keys = bindings
         .iter()
-        .filter(|((_, selected), bound)| *selected == selection && bound.commands.contains(&command))
+        .filter(|((_, selected), bound)| {
+            *selected == selection && bound.commands.contains(&command)
+        })
         .map(|((key, _), bound)| {
-            let seq = if bound.commands.len() == 1 { "" } else { " (seq)" };
+            let seq = if bound.commands.len() == 1 {
+                ""
+            } else {
+                " (seq)"
+            };
             format!("{key}{seq}{}", group_text(bound))
         })
         .collect();
@@ -368,7 +403,14 @@ fn key_report() -> Result<String, Error> {
             let items = bound
                 .commands
                 .iter()
-                .map(|cmd| format!("{} ({}){}", cmd.id(), cmd.behavior(selection), group_text(bound)))
+                .map(|cmd| {
+                    format!(
+                        "{} ({}){}",
+                        cmd.id(),
+                        cmd.behavior(selection),
+                        group_text(bound)
+                    )
+                })
                 .collect();
             join_or_dash(items, " → ")
         }
@@ -383,13 +425,22 @@ fn key_report() -> Result<String, Error> {
         ]
     });
     Ok(table(
-        &["Key sequence", "Context", "Default binding", "Configured binding"],
+        &[
+            "Key sequence",
+            "Context",
+            "Default binding",
+            "Configured binding",
+        ],
         rows,
     ))
 }
 
 fn themes_report() -> Result<String, Error> {
-    let built_in = vec!["default".into(), "built-in (lu --theme)".into(), String::new()];
+    let built_in = vec![
+        "default".into(),
+        "built-in (lu --theme)".into(),
+        String::new(),
+    ];
     let files = Config::theme_files(&paths::config()?)?
         .into_iter()
         .map(|file| {
@@ -400,7 +451,10 @@ fn themes_report() -> Result<String, Error> {
             }
         });
     let note = "\nSelect a theme with theme = \"NAME\" in config.toml.\n";
-    Ok(table(&["Name", "File", "Error"], std::iter::once(built_in).chain(files)) + note)
+    Ok(table(
+        &["Name", "File", "Error"],
+        std::iter::once(built_in).chain(files),
+    ) + note)
 }
 
 fn update_grammars(target: &str) -> Result<(), Error> {
@@ -568,7 +622,11 @@ fn language_defaults(name: &str) -> Result<String, Error> {
         .map(|&(open, close)| format!("{open}{close}"))
         .collect();
     writeln!(output, "auto_pairs = {}", toml::Value::try_from(pairs)?)?;
-    writeln!(output, "auto_indent = {}", editing.auto_indent.unwrap_or(true))?;
+    writeln!(
+        output,
+        "auto_indent = {}",
+        editing.auto_indent.unwrap_or(true)
+    )?;
     if let Some(token) = &editing.comment {
         writeln!(output, "comment = {}", toml::Value::String(token.clone()))?;
     }
@@ -611,7 +669,11 @@ fn language_defaults(name: &str) -> Result<String, Error> {
         && let Some(source) = languages.grammars.get(grammar)
     {
         let grammars = BTreeMap::from([(grammar, source)]);
-        write!(output, "\n{}", toml::to_string(&BTreeMap::from([("grammar", grammars)]))?)?;
+        write!(
+            output,
+            "\n{}",
+            toml::to_string(&BTreeMap::from([("grammar", grammars)]))?
+        )?;
     }
     Ok(output)
 }
@@ -626,8 +688,14 @@ mod tests {
         let path = dir.path().join("config.toml");
         std::fs::write(&path, language_defaults("git-commit").unwrap()).unwrap();
         let config = Config::load(&path).unwrap();
-        let query = config.languages.grammars["gitcommit"].query.as_ref().unwrap();
-        assert_eq!(query.path, Path::new("crates/grammars/src/gitcommit/highlights.scm"));
+        let query = config.languages.grammars["gitcommit"]
+            .query
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            query.path,
+            Path::new("crates/grammars/src/gitcommit/highlights.scm")
+        );
     }
 
     #[test]

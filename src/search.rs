@@ -1,5 +1,5 @@
 use crate::buffer::{Buffer, Selection};
-use crate::edit::ChangeSet;
+use crate::edit::{ChangeSet, TextEdit};
 use crate::popup::LineInput;
 use crate::textutil::line_content_end;
 use regex::{Regex, RegexBuilder};
@@ -52,6 +52,39 @@ fn regex(pattern: &str) -> Result<Regex, String> {
         })
 }
 
+/// The regex that `Search::matches` came from (its `as_str` is the pattern) and the buffer
+/// version they were found at, so that edits can update them.
+struct Cache {
+    regex: Regex,
+    version: usize,
+}
+
+/// Whether every match of `pattern` stays within one line, so that rescanning whole lines
+/// finds the same matches as scanning the whole scope. This is conservative: anything that
+/// may match a line break, or whose `^` and `$` look past the line, is not line-local.
+fn is_line_local(pattern: &str) -> bool {
+    // Only the multi-line flag makes `^` and `$` depend on the line alone.
+    let multi_line = pattern.starts_with("(?m)") && pattern.matches("(?").count() == 1;
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        let local = match ch {
+            '\\' => match chars.next() {
+                Some('d' | 'w' | 'b' | 'B' | 't' | 'f') => true,
+                Some(escaped) => escaped.is_ascii_punctuation(),
+                None => false,
+            },
+            '[' => !matches!(chars.clone().next(), Some('^' | ':')),
+            '.' => false,
+            '^' | '$' => multi_line,
+            _ => !ch.is_control(),
+        };
+        if !local {
+            return false;
+        }
+    }
+    true
+}
+
 pub struct Search {
     pub input: LineInput,
     pub error: Option<String>,
@@ -59,10 +92,8 @@ pub struct Search {
     pub mark_key: String,
     /// Search scopes as absolute character ranges in the buffer.
     scopes: Vec<Range<usize>>,
-    /// Text of each scope, copied when the buffer version last changed.
-    snapshot: Vec<String>,
-    /// Buffer version that `scopes` and `snapshot` were taken at.
-    version: Option<usize>,
+    /// The regex and buffer version that `matches` were found with.
+    cache: Option<Cache>,
     matches: Vec<Range<usize>>,
     /// Whether `matches` stops at [`MAX_MATCHES`] and more exist.
     truncated: bool,
@@ -93,33 +124,12 @@ impl Search {
             error: None,
             mark_key: "ctrl+d".into(),
             scopes: ranges,
-            snapshot: Vec::new(),
-            version: None,
+            cache: None,
             matches: Vec::new(),
             truncated: false,
             current: None,
             marked: Vec::new(),
         }
-    }
-
-    /// Clamps the scopes to the buffer and re-copies their text when the buffer changed.
-    fn sync(&mut self, buffer: &Buffer) {
-        let version = buffer.version();
-        if self.version == Some(version) {
-            return;
-        }
-        let text = buffer.text();
-        let len = text.len_chars();
-        for scope in &mut self.scopes {
-            scope.start = scope.start.min(len);
-            scope.end = scope.end.min(len).max(scope.start);
-        }
-        self.snapshot = self
-            .scopes
-            .iter()
-            .map(|scope| text.slice(scope.clone()).to_string())
-            .collect();
-        self.version = Some(version);
     }
 
     pub fn apply_change(&mut self, change: &ChangeSet, buffer: &Buffer) {
@@ -138,14 +148,100 @@ impl Search {
                 false
             }
         });
-        self.refresh(buffer);
+        if !self.update_for_change(change, buffer) {
+            self.refresh(buffer);
+        }
+    }
+
+    /// Updates the matches for `change` by rescanning only the lines it touched. Matches on
+    /// other lines keep their text, so they are only shifted. Returns false when the change
+    /// needs a full refresh instead.
+    fn update_for_change(&mut self, change: &ChangeSet, buffer: &Buffer) -> bool {
+        let Some(cache) = &mut self.cache else {
+            return false;
+        };
+        if cache.version != change.before_version
+            || change.after_version != buffer.version()
+            || cache.regex.as_str() != self.input.text()
+            || self.truncated
+            || !is_line_local(cache.regex.as_str())
+            || self
+                .scopes
+                .windows(2)
+                .any(|pair| pair[0].end > pair[1].start)
+        {
+            return false;
+        }
+        let regex = cache.regex.clone();
+        let batches: Vec<_> = change
+            .batches
+            .iter()
+            .filter(|batch| !batch.is_empty())
+            .collect();
+        let edits: &[TextEdit] = match batches.as_slice() {
+            [] => &[],
+            [batch] => &batch[..],
+            _ => return false,
+        };
+        let before = &change.before;
+        let before_len = before.len_chars();
+        let text = buffer.text();
+        let after_len = text.len_chars();
+        let Some(span) = edits
+            .iter()
+            .map(|edit| edit.range.clone())
+            .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
+        else {
+            // The text did not change, so the matches stand.
+            cache.version = buffer.version();
+            self.finish(buffer);
+            return true;
+        };
+        // Offsets after the edited lines keep their distance to the end of the text.
+        let shift = |offset: usize| after_len - (before_len - offset);
+        // The edited lines, in the old text. Their line breaks are not edited, so the same
+        // lines in the new text run from `old_start` to `new_end`.
+        let old_start = before.line_to_char(before.char_to_line(span.start));
+        let old_end = line_content_end(before, before.char_to_line(span.end));
+        let new_end = shift(old_end);
+        let mut updated = std::mem::take(&mut self.matches);
+        // Matches start on a line, so they are kept or replaced as a whole.
+        let first = updated.partition_point(|found| found.start < old_start);
+        let rest = updated.partition_point(|found| found.start <= old_end);
+        let tail: Vec<Range<usize>> = updated[rest..]
+            .iter()
+            .map(|found| shift(found.start)..shift(found.end))
+            .collect();
+        updated.truncate(first);
+        let window = old_start..new_end;
+        for scope in &self.scopes {
+            if scope.start > window.end || scope.end < window.start {
+                continue;
+            }
+            let scoped_range = scope.start.max(window.start)..scope.end.min(window.end);
+            let scoped = text.slice(scoped_range.clone()).to_string();
+            let mut map = CharMap::new(&scoped, scoped_range.start);
+            for found in regex.find_iter(&scoped) {
+                updated.push(map.range(found.range()));
+            }
+        }
+        updated.extend(tail);
+        updated.dedup();
+        if updated.len() > MAX_MATCHES {
+            return false;
+        }
+        self.matches = updated;
+        cache.version = buffer.version();
+        self.finish(buffer);
+        true
     }
 
     pub fn refresh(&mut self, buffer: &Buffer) {
         self.matches.clear();
         self.truncated = false;
-        self.current = None;
+        self.cache = None;
         self.error = None;
+        self.current = None;
         if self.input.is_empty() {
             self.marked.clear();
             return;
@@ -157,10 +253,16 @@ impl Search {
                 return;
             }
         };
-        self.sync(buffer);
-        'scopes: for (scope, text) in self.scopes.iter().zip(&self.snapshot) {
-            let mut map = CharMap::new(text, scope.start);
-            for found in regex.find_iter(text) {
+        let text = buffer.text();
+        let len = text.len_chars();
+        for scope in &mut self.scopes {
+            scope.start = scope.start.min(len);
+            scope.end = scope.end.min(len).max(scope.start);
+        }
+        'scopes: for scope in &self.scopes {
+            let scoped = text.slice(scope.clone()).to_string();
+            let mut map = CharMap::new(&scoped, scope.start);
+            for found in regex.find_iter(&scoped) {
                 let range = map.range(found.range());
                 if self.matches.last() == Some(&range) {
                     continue;
@@ -172,10 +274,24 @@ impl Search {
                 self.matches.push(range);
             }
         }
+        self.cache = Some(Cache {
+            regex,
+            version: buffer.version(),
+        });
+        self.finish(buffer);
+    }
+
+    /// Drops marks that no longer match and points `current` at the first match from the
+    /// cursor on.
+    fn finish(&mut self, buffer: &Buffer) {
+        self.current = None;
         let matches = &self.matches;
         self.marked.retain(|range| matches.contains(range));
         if !self.matches.is_empty() {
-            let head = buffer.selections().first().map_or(0, |selection| selection.head);
+            let head = buffer
+                .selections()
+                .first()
+                .map_or(0, |selection| selection.head);
             let next = self
                 .matches
                 .partition_point(|found| found.start < head && !found.contains(&head));
@@ -562,7 +678,10 @@ mod tests {
         search.refresh(&buffer);
         assert_eq!(search.counts(), (1, 3));
         // With no marks, Esc selects the current match.
-        assert_eq!(search.escape_selections(), [Selection { anchor: 0, head: 1 }]);
+        assert_eq!(
+            search.escape_selections(),
+            [Selection { anchor: 0, head: 1 }]
+        );
         search.mark_current();
         search.mark_current();
         assert_eq!(search.marked_count(), 2);
@@ -570,7 +689,10 @@ mod tests {
         // Marked matches are selected in text order.
         assert_eq!(
             search.escape_selections(),
-            [Selection { anchor: 0, head: 1 }, Selection { anchor: 4, head: 5 }]
+            [
+                Selection { anchor: 0, head: 1 },
+                Selection { anchor: 4, head: 5 }
+            ]
         );
         // A marked match stays marked while the query still finds it.
         search.input.insert("c");
@@ -587,5 +709,181 @@ mod tests {
         search.refresh(&buffer);
         assert_eq!(search.counts().1, MAX_MATCHES);
         assert_eq!(search.total_label(), format!("{MAX_MATCHES}+"));
+    }
+
+    /// A search for the same scopes and input, refreshed from scratch.
+    fn fresh_search(search: &Search, buffer: &Buffer) -> Search {
+        let mut fresh = Search::new(buffer);
+        fresh.scopes = search.scopes.clone();
+        fresh.input = search.input.text().into();
+        fresh.refresh(buffer);
+        fresh
+    }
+
+    fn find(buffer: &Buffer, needle: &str) -> usize {
+        let text = buffer.text().to_string();
+        let byte = text.find(needle).expect("the needle is in the text");
+        text[..byte].chars().count()
+    }
+
+    /// Replaces `range` and checks that the incremental matches equal a full scan.
+    fn apply_edit(buffer: &mut Buffer, search: &mut Search, range: Range<usize>, text: &str) {
+        buffer.set_selections(vec![Selection {
+            anchor: range.start,
+            head: range.end,
+        }]);
+        let change = buffer
+            .type_text(text, Edit::Command, 10)
+            .expect("the edit changes the text");
+        search.apply_change(&change, buffer);
+        let fresh = fresh_search(search, buffer);
+        assert_eq!(
+            search.matches, fresh.matches,
+            "after editing {range:?} to {text:?}"
+        );
+        assert_eq!(search.current, fresh.current);
+    }
+
+    #[test]
+    fn edits_before_inside_and_after_matches_update_the_matches() {
+        let mut buffer = Buffer::new(None).unwrap();
+        buffer.type_text("ab xab\nab\nb ab\nend", Edit::Command, 10);
+        buffer.set_selections(vec![Selection::cursor(0)]);
+        let mut search = Search::new(&buffer);
+        search.input = "ab".into();
+        search.refresh(&buffer);
+        assert_eq!(search.counts(), (1, 4));
+        // Before the first match.
+        apply_edit(&mut buffer, &mut search, 0..0, "z");
+        assert_eq!(search.counts().1, 4);
+        // Inside a match, which removes it.
+        apply_edit(&mut buffer, &mut search, 2..2, "-");
+        assert_eq!(search.counts().1, 3);
+        // Right after a match, which keeps it.
+        let at = find(&buffer, "xab") + 3;
+        apply_edit(&mut buffer, &mut search, at..at, "c");
+        assert_eq!(search.counts().1, 3);
+        // Deleting a whole match.
+        let at = find(&buffer, "ab\n");
+        apply_edit(&mut buffer, &mut search, at..at + 2, "");
+        assert_eq!(search.counts().1, 2);
+        // Joining two lines, then making a match across the new join.
+        let at = find(&buffer, "\nb");
+        apply_edit(&mut buffer, &mut search, at..at + 1, "");
+        let at = find(&buffer, "end");
+        apply_edit(&mut buffer, &mut search, at..at, "ab");
+        assert_eq!(search.counts().1, 3);
+    }
+
+    #[test]
+    fn word_boundary_matches_see_their_neighbours() {
+        let mut buffer = Buffer::new(None).unwrap();
+        buffer.type_text("foo bar\nfoo", Edit::Command, 10);
+        buffer.set_selections(vec![Selection::cursor(0)]);
+        let mut search = Search::new(&buffer);
+        search.input = r"\bfoo\b".into();
+        search.refresh(&buffer);
+        assert_eq!(search.counts().1, 2);
+        // A letter before the word takes away its boundary.
+        apply_edit(&mut buffer, &mut search, 0..0, "x");
+        assert_eq!(search.counts().1, 1);
+        // A letter after the second word takes away its boundary too.
+        let at = find(&buffer, "\nfoo") + 4;
+        apply_edit(&mut buffer, &mut search, at..at, "s");
+        assert_eq!(search.counts().1, 0);
+    }
+
+    #[test]
+    fn line_local_patterns_are_recognized() {
+        for pattern in ["ab", r"\bab\b", "(?m)^a$", r"\d+\.\w"] {
+            assert!(is_line_local(pattern), "{pattern}");
+        }
+        for pattern in [
+            "^a",
+            "a.",
+            r"\s",
+            r"[^a]",
+            "a\nb",
+            "[[:space:]]",
+            r"a\n",
+            r"\p{L}",
+        ] {
+            assert!(!is_line_local(pattern), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn random_edits_match_a_full_rescan() {
+        let patterns = [
+            "ab", "a", "b+", r"\bab\b", "(?m)^a", "(?m)b$", "(?m)^$", "x*", r"a\nb", r"[^a]",
+            r"\s", "a|ab",
+        ];
+        let alphabet = ['a', 'b', ' ', '\n'];
+        let mut rng = Lcg(7);
+        for pattern in patterns {
+            for scoped in [false, true] {
+                let mut buffer = Buffer::new(None).unwrap();
+                let initial: String = (0..200)
+                    .map(|_| alphabet[rng.next(alphabet.len())])
+                    .collect();
+                buffer.type_text(&initial, Edit::Command, 10);
+                let selections = if scoped {
+                    vec![
+                        Selection {
+                            anchor: 10,
+                            head: 60,
+                        },
+                        Selection {
+                            anchor: 80,
+                            head: 150,
+                        },
+                    ]
+                } else {
+                    vec![Selection::cursor(0)]
+                };
+                buffer.set_selections(selections);
+                let mut search = Search::new(&buffer);
+                search.input = pattern.into();
+                search.refresh(&buffer);
+                for _ in 0..300 {
+                    let len = buffer.text().len_chars();
+                    let start = rng.next(len + 1);
+                    let end = (start + rng.next(4)).min(len);
+                    let text: String = (0..rng.next(4))
+                        .map(|_| alphabet[rng.next(alphabet.len())])
+                        .collect();
+                    buffer.set_selections(vec![Selection {
+                        anchor: start,
+                        head: end,
+                    }]);
+                    let Some(change) = buffer.type_text(&text, Edit::Command, 10) else {
+                        continue;
+                    };
+                    search.apply_change(&change, &buffer);
+                    let fresh = fresh_search(&search, &buffer);
+                    assert_eq!(
+                        search.matches, fresh.matches,
+                        "pattern {pattern:?}, scoped {scoped}"
+                    );
+                    assert_eq!(
+                        search.current, fresh.current,
+                        "pattern {pattern:?}, scoped {scoped}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A small deterministic generator for the randomized test.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self, bound: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as usize) % bound
+        }
     }
 }

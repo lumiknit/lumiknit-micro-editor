@@ -23,15 +23,17 @@ pub use list::{Body, Item, List, Preview, Row};
 pub use prompt::{Prompt, PromptKind};
 
 use crate::app::commands::Cmd;
+use crossterm::event::{KeyCode, KeyEvent};
+use std::rc::Rc;
 
 /// Tab width for measuring popup text. Popup text has no tabs in practice, so the value only
 /// fixes the measure.
 pub const TAB_WIDTH: usize = 4;
 
-use crossterm::event::{KeyCode, KeyEvent};
-use std::rc::Rc;
-
 /// The popup open over the editor. At most one is open at a time.
+// The list variant is large, but a popup is one value at a time, so boxing it is not worth
+// the indirection on every key and frame.
+#[allow(clippy::large_enum_variant)]
 pub enum Popup {
     List(List),
     Prompt(Prompt),

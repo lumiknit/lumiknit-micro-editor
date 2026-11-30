@@ -9,8 +9,8 @@ use crate::{
     app::commands::{Cmd, builtin},
     keymap::text_input_char,
     textutil::{
-        display_width, next_grapheme_boundary, prev_grapheme_boundary, subword_left,
-        subword_right, word_left, word_right,
+        display_width, next_grapheme_boundary, prev_grapheme_boundary, subword_left, subword_right,
+        word_left, word_right,
     },
 };
 use crossterm::event::{KeyCode, KeyEvent};
@@ -72,7 +72,10 @@ pub enum Motion {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextAction {
     /// Moves the cursor. With `select`, the selection grows from the anchor.
-    Move { motion: Motion, select: bool },
+    Move {
+        motion: Motion,
+        select: bool,
+    },
     /// Deletes the selection, or the grapheme before the cursor.
     Backspace,
     /// Deletes the selection, or the grapheme after the cursor.
@@ -301,7 +304,11 @@ impl LineInput {
             Motion::SubwordRight => subword_right(rope, index),
             Motion::LineStart => 0,
             Motion::SmartStart => {
-                let first = self.text.chars().take_while(|ch| ch.is_whitespace()).count();
+                let first = self
+                    .text
+                    .chars()
+                    .take_while(|ch| ch.is_whitespace())
+                    .count();
                 if index == first { 0 } else { first }
             }
             Motion::LineEnd => rope.len_chars(),
@@ -638,11 +645,17 @@ mod tests {
         }
         let view = input.view(5);
         assert!(view.more_before && view.more_after);
-        assert_eq!((view.before.as_str(), view.after.as_str(), view.cursor), ("ef", "g", 3));
+        assert_eq!(
+            (view.before.as_str(), view.after.as_str(), view.cursor),
+            ("ef", "g", 3)
+        );
 
         let view = input.view(12);
         assert!(!view.more_before && !view.more_after);
-        assert_eq!((view.before.as_str(), view.after.as_str()), ("abcdef", "ghij"));
+        assert_eq!(
+            (view.before.as_str(), view.after.as_str()),
+            ("abcdef", "ghij")
+        );
     }
 
     #[test]

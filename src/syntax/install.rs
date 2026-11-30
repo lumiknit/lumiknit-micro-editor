@@ -42,11 +42,16 @@ struct Installed {
     helix_revision: Option<String>,
 }
 
+/// Key of a grammar load: the grammar name and the query override.
+type LoadKey = (String, Option<PathBuf>);
+/// Outcome of a load. `Ok(None)` means the grammar is not installed.
+type LoadResult = Result<Option<LoadedGrammar>, String>;
+
 #[derive(Clone)]
 pub struct Store {
     root: PathBuf,
-    /// Compiled Wasm languages and queries, shared across buffers.
-    loaded: Rc<RefCell<HashMap<(String, Option<PathBuf>), LoadedGrammar>>>,
+    /// Outcomes of loads, shared across clones and cleared by `update`.
+    loads: Rc<RefCell<HashMap<LoadKey, LoadResult>>>,
 }
 
 /// Shared handle to a loaded grammar. Cloning only bumps reference counts.
@@ -77,10 +82,19 @@ impl Store {
         }
     }
     pub fn new() -> Result<Self, String> {
-        Ok(Self {
-            root: crate::paths::tree_sitter()?,
-            loaded: Rc::new(RefCell::default()),
-        })
+        Ok(Self::with_root(crate::paths::tree_sitter()?))
+    }
+
+    fn with_root(root: PathBuf) -> Self {
+        Self {
+            root,
+            loads: Rc::new(RefCell::default()),
+        }
+    }
+
+    /// Forgets cached loads and failures, because installing replaces bundles on disk.
+    fn forget_loads(&self) {
+        self.loads.borrow_mut().clear();
     }
 
     pub fn list(&self, languages: &Languages, mut out: impl Write) -> Result<(), String> {
@@ -170,7 +184,7 @@ impl Store {
 
     pub fn update(&self, languages: &Languages, target: &str) -> Result<(), String> {
         // Installing replaces bundles on disk, so earlier cached loads may be stale.
-        self.loaded.borrow_mut().clear();
+        self.forget_loads();
         let grammars: Vec<_> = if matches!(target, "all" | "installed") {
             languages
                 .grammars
@@ -197,10 +211,7 @@ impl Store {
             eprintln!("{progress}: Checking installation");
             // Each job gets its own `Store`: the grammar cache is not thread-safe, and install
             // only touches this grammar's directory.
-            let store = Store {
-                root: root.to_path_buf(),
-                loaded: Rc::new(RefCell::default()),
-            };
+            let store = Store::with_root(root.to_path_buf());
             let result = store.install(name, source, helix, &progress);
             match &result {
                 Ok((updated, installed)) => println!(
@@ -243,32 +254,22 @@ impl Store {
         }
     }
 
-    /// Loads an installed grammar and its highlight query. The result is cached, so later
-    /// loads of the same grammar and override share the parser and compiled query.
-    pub fn load(
-        &self,
-        name: &str,
-        query_override: Option<&Path>,
-    ) -> Result<Option<LoadedGrammar>, String> {
+    /// Loads an installed grammar and its highlight query. Both successes and failures are
+    /// cached, so later loads of the same grammar and override do not touch the disk. Failures
+    /// are retried only after `update`.
+    pub fn load(&self, name: &str, query_override: Option<&Path>) -> LoadResult {
         let key = (name.to_owned(), query_override.map(Path::to_path_buf));
-        let cached = self.loaded.borrow().get(&key).cloned();
-        if let Some(loaded) = cached {
-            return Ok(Some(loaded));
+        if let Some(result) = self.loads.borrow().get(&key) {
+            return result.clone();
         }
-        let Some(loaded) = self.load_fresh(name, query_override)? else {
-            return Ok(None);
-        };
-        self.loaded.borrow_mut().insert(key, loaded.clone());
-        Ok(Some(loaded))
+        let result = self.load_fresh(name, query_override);
+        self.loads.borrow_mut().insert(key, result.clone());
+        result
     }
 
     /// Like `load`, but reads the manifest, Wasm module and query from disk again and does not
     /// cache the result. Used while installing, when the bundle may change.
-    fn load_fresh(
-        &self,
-        name: &str,
-        query_override: Option<&Path>,
-    ) -> Result<Option<LoadedGrammar>, String> {
+    fn load_fresh(&self, name: &str, query_override: Option<&Path>) -> LoadResult {
         let Some(installed) = self.manifest(name)? else {
             return Ok(None);
         };
@@ -765,21 +766,49 @@ mod tests {
     #[test]
     fn legacy_installations_are_skipped_even_when_the_bundle_exists() {
         let root = tempfile::tempdir().unwrap();
-        let store = Store {
-            root: root.path().to_owned(),
-            loaded: Rc::new(RefCell::default()),
-        };
+        let store = Store::with_root(root.path().to_owned());
         let grammar = root.path().join("test");
         fs::create_dir_all(grammar.join("gen-old")).unwrap();
         fs::write(grammar.join("gen-old").join(WASM), "invalid parser").unwrap();
-        fs::write(
-            grammar.join(MANIFEST),
-            "generation = 'gen-old'\ncommit = 'commit'\nabi = 15\n\
-             [source]\ngit = 'repo'\nrev = 'commit'\n",
-        )
-        .unwrap();
+        fs::write(grammar.join(MANIFEST), LEGACY_MANIFEST).unwrap();
 
         assert!(store.load("test", None).unwrap().is_none());
         assert_eq!(store.status("test", None), "reinstall required");
+    }
+
+    const LEGACY_MANIFEST: &str = "generation = 'gen-old'\ncommit = 'commit'\nabi = 15\n\
+         [source]\ngit = 'repo'\nrev = 'commit'\n";
+
+    #[test]
+    fn failed_loads_are_cached_until_the_store_is_updated() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::with_root(root.path().to_owned());
+        let grammar = root.path().join("test");
+        fs::create_dir_all(&grammar).unwrap();
+        fs::write(grammar.join(MANIFEST), "not = [").unwrap();
+        assert!(store.load("test", None).is_err());
+
+        // The manifest is now readable, but the failure is still cached.
+        fs::write(grammar.join(MANIFEST), LEGACY_MANIFEST).unwrap();
+        assert!(store.load("test", None).is_err());
+        assert!(store.clone().load("test", None).is_err());
+
+        // What `update` does after installing.
+        store.forget_loads();
+        assert!(store.load("test", None).unwrap().is_none());
+    }
+
+    #[test]
+    fn missing_grammars_are_cached_as_absent() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::with_root(root.path().to_owned());
+        assert!(store.load("test", None).unwrap().is_none());
+        // A grammar installed later is not seen until the store is updated.
+        let grammar = root.path().join("test");
+        fs::create_dir_all(&grammar).unwrap();
+        fs::write(grammar.join(MANIFEST), "not = [").unwrap();
+        assert!(store.load("test", None).unwrap().is_none());
+        store.forget_loads();
+        assert!(store.load("test", None).is_err());
     }
 }

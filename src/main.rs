@@ -26,9 +26,8 @@ use crossterm::{
     cursor::Show,
     event::{
         self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-        EnableFocusChange, EnableMouseCapture,
-        Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-        PushKeyboardEnhancementFlags,
+        EnableFocusChange, EnableMouseCapture, Event, KeyEventKind, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     style::{Attribute, SetAttribute},
@@ -38,7 +37,7 @@ use std::{
     env,
     io::{self, Write},
     process::{Command, ExitCode},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Default)]
@@ -124,31 +123,58 @@ fn run(mut app: App) -> Result<(), cli::Error> {
     let mut terminal = Terminal::enter()?;
     let mut output = io::stdout().lock();
     let mut renderer = ui::Renderer::default();
-    'editor: while !app.quit {
-        app.poll_lsp();
-        app.poll_git();
-        app.poll_shell();
-        app.poll_grep();
+    let mut needs_draw = true;
+    while !app.quit {
+        poll_background(&mut app);
         terminal.update_mouse(&mut output, app.mouse_enabled(mouse_supported))?;
-        renderer.draw(&mut output, &mut app)?;
+        if needs_draw {
+            renderer.draw(&mut output, &mut app)?;
+            needs_draw = false;
+        }
+        if wait_for_input(&mut app, &renderer)? {
+            // Background work or a timer changed what is shown.
+            needs_draw = true;
+            continue;
+        }
+        // Handle the event that woke us, then everything already queued, before drawing once.
         loop {
-            let expiry = renderer
-                .scroll_expiry()
-                .into_iter()
-                .chain(app.notice_deadline())
-                .min()
-                .map(|time| time.saturating_duration_since(std::time::Instant::now()));
-            // Git, shell and grep results, and LSP responses that are awaited, are polled
-            // at a short tick. Other LSP traffic (mainly diagnostics) is only checked at a
-            // moderate tick: the reader thread cannot wake crossterm's poll, and a live
-            // server stays alive for the whole session, so a short tick would wake the
-            // editor needlessly while idle.
-            let spinning = app.lsp_progress_title().is_some();
-            let background = if app.git_active()
-                || app.shell_active()
-                || app.grep_active()
-                || app.lsp_busy()
-            {
+            let input = event::read()?;
+            needs_draw |= handle_event(&mut app, &terminal, &renderer, input);
+            if app.quit || !event::poll(Duration::ZERO)? {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Polls the background sources. Returns whether any of them delivered a result.
+fn poll_background(app: &mut App) -> bool {
+    let lsp = app.poll_lsp();
+    let git = app.poll_git();
+    let shell = app.poll_shell();
+    let grep = app.poll_grep();
+    lsp | git | shell | grep
+}
+
+/// Waits until input is ready, or until background work or a timer needs a redraw. Returns
+/// `true` in the second case. Returns `false` when input is ready or nothing is pending.
+fn wait_for_input(app: &mut App, renderer: &ui::Renderer) -> io::Result<bool> {
+    loop {
+        let expiry = renderer
+            .scroll_expiry()
+            .into_iter()
+            .chain(app.notice_deadline())
+            .min()
+            .map(|time| time.saturating_duration_since(Instant::now()));
+        // Git, shell and grep results, and LSP responses that are awaited, are polled
+        // at a short tick. Other LSP traffic (mainly diagnostics) is only checked at a
+        // moderate tick: the reader thread cannot wake crossterm's poll, and a live
+        // server stays alive for the whole session, so a short tick would wake the
+        // editor needlessly while idle.
+        let spinning = app.lsp_progress_title().is_some();
+        let background =
+            if app.git_active() || app.shell_active() || app.grep_active() || app.lsp_busy() {
                 Some(Duration::from_millis(25))
             } else if spinning {
                 // The status line spinner animates only while a server is busy.
@@ -158,42 +184,48 @@ fn run(mut app: App) -> Result<(), cli::Error> {
             } else {
                 None
             };
-            let Some(wait) = expiry.into_iter().chain(background).min() else {
-                break;
-            };
-            if event::poll(wait)? {
-                break;
-            }
-            let lsp = app.poll_lsp();
-            let git = app.poll_git();
-            let shell = app.poll_shell();
-            let grep = app.poll_grep();
-            let expired = app.expire_notices();
-            if lsp
-                || git
-                || shell
-                || grep
-                || expired
-                || spinning
-                || renderer
-                    .scroll_expiry()
-                    .is_some_and(|time| time <= std::time::Instant::now())
-            {
-                continue 'editor;
-            }
+        let Some(wait) = expiry.into_iter().chain(background).min() else {
+            return Ok(false);
+        };
+        if event::poll(wait)? {
+            return Ok(false);
         }
-        match event::read()? {
-            Event::Key(key) if key.kind != KeyEventKind::Release => app.key(key),
-            Event::Paste(text) => app.paste(&text),
-            Event::Mouse(event) if terminal.mouse => {
-                app.mouse(event, renderer.hit_at(event.column, event.row))
-            }
-            Event::Resize(_, _) => app.redraw = true,
-            Event::FocusGained => app.check_external_changes(),
-            _ => {}
+        let polled = poll_background(app);
+        let expired = app.expire_notices();
+        let scroll_due = renderer
+            .scroll_expiry()
+            .is_some_and(|time| time <= Instant::now());
+        if polled || expired || spinning || scroll_due {
+            return Ok(true);
         }
     }
-    Ok(())
+}
+
+/// Applies one terminal event. Returns whether the screen needs a redraw.
+fn handle_event(app: &mut App, terminal: &Terminal, renderer: &ui::Renderer, input: Event) -> bool {
+    match input {
+        Event::Key(key) if key.kind != KeyEventKind::Release => {
+            app.key(key);
+            true
+        }
+        Event::Paste(text) => {
+            app.paste(&text);
+            true
+        }
+        Event::Mouse(event) if terminal.mouse => {
+            app.mouse(event, renderer.hit_at(event.column, event.row));
+            true
+        }
+        Event::Resize(_, _) => {
+            app.redraw = true;
+            true
+        }
+        Event::FocusGained => {
+            app.check_external_changes();
+            true
+        }
+        _ => false,
+    }
 }
 
 fn terminal_supports_mouse() -> bool {

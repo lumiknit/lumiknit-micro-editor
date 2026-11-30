@@ -115,38 +115,51 @@ pub fn enclosing_brackets(
     (closer >= position).then_some((opener, closer))
 }
 
-/// The quote pair on the cursor's line that contains `position`. Quotes pair up in order
-/// from the start of the line, and a backslash escapes the character after it.
-pub fn enclosing_quotes(text: &Rope, position: usize, quote: char) -> Option<(usize, usize)> {
-    let line = text.char_to_line(position.min(text.len_chars()));
-    let start = text.line_to_char(line);
-    let end = line_content_end(text, line);
-    let mut open = None;
-    let mut escaped = false;
-    for index in start..end {
-        let ch = text.char(index);
-        if escaped {
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == quote {
-            match open.take() {
-                None => open = Some(index),
-                Some(opener) if opener <= position && position <= index => {
-                    return Some((opener, index));
-                }
-                Some(_) => {}
-            }
+/// The nearest `delimiter` before `position`, searching the whole text.
+fn nearest_before(text: &Rope, position: usize, delimiter: char) -> Option<usize> {
+    let position = position.min(text.len_chars());
+    let mut chars = text.chars_at(position);
+    let mut index = position;
+    while let Some(ch) = chars.prev() {
+        index -= 1;
+        if ch == delimiter {
+            return Some(index);
         }
     }
     None
+}
+
+/// The nearest `delimiter` at or after `position`, searching the whole text.
+fn nearest_after(text: &Rope, position: usize, delimiter: char) -> Option<usize> {
+    let position = position.min(text.len_chars());
+    text.chars_at(position)
+        .position(|ch| ch == delimiter)
+        .map(|offset| position + offset)
+}
+
+/// The pair for a delimiter that opens and closes with the same character, such as a quote
+/// or `:`. It is the nearest `delimiter` on each side of `position`, as in Helix: escapes and
+/// line breaks are ignored. A cursor on the delimiter pairs it with the next one, or with the
+/// previous one at the end of the text.
+pub fn nearest_same_pair(text: &Rope, position: usize, delimiter: char) -> Option<(usize, usize)> {
+    let position = position.min(text.len_chars());
+    if position < text.len_chars() && text.char(position) == delimiter {
+        if let Some(after) = nearest_after(text, position + 1, delimiter) {
+            return Some((position, after));
+        }
+        return nearest_before(text, position, delimiter).map(|before| (before, position));
+    }
+    Some((
+        nearest_before(text, position, delimiter)?,
+        nearest_after(text, position, delimiter)?,
+    ))
 }
 
 /// The pair of delimiters that surrounds `position` for `delimiter`, as offsets.
 pub fn surrounding(text: &Rope, position: usize, delimiter: char) -> Option<(usize, usize)> {
     let (open, close) = delimiter_pair(delimiter);
     if open == close {
-        enclosing_quotes(text, position, open)
+        nearest_same_pair(text, position, open)
     } else {
         enclosing_brackets(text, position, open, close)
     }
@@ -244,7 +257,7 @@ fn paragraph_object(text: &Rope, position: usize, around: bool) -> Option<Range<
 /// object here.
 ///
 /// Objects: `w` word, `W` WORD, `p` paragraph, `(` `)` `b`, `[` `]`, `{` `}` `B`, `<` `>`,
-/// and the quotes `"`, `'` and `` ` ``.
+/// and the same-character pairs `"`, `'`, `` ` `` and `:`.
 pub fn object_range(
     text: &Rope,
     position: usize,
@@ -262,12 +275,12 @@ pub fn object_range(
         'w' => word_object(text, position, false, around),
         'W' => word_object(text, position, true, around),
         'p' => paragraph_object(text, position, around),
-        '"' | '\'' | '`' => enclosing_quotes(text, position, object).map(pair),
         '(' | ')' | 'b' | '[' | ']' | '{' | '}' | 'B' | '<' | '>' => {
             let (open, close) = delimiter_pair(object);
             enclosing_brackets(text, position, open, close).map(pair)
         }
-        _ => None,
+        // Any other character is a same-character pair, as in Helix: quotes, `:`, `-`, `|`, ...
+        _ => nearest_same_pair(text, position, object).map(pair),
     }
 }
 
@@ -282,23 +295,25 @@ pub fn select_objects(
     let mut found = false;
     let next = selections
         .iter()
-        .map(|&selection| match object_range(text, selection.head, object, around) {
-            Some(range) => {
-                found = true;
-                if selection.anchor <= selection.head {
-                    Selection {
-                        anchor: range.start,
-                        head: range.end,
-                    }
-                } else {
-                    Selection {
-                        anchor: range.end,
-                        head: range.start,
+        .map(
+            |&selection| match object_range(text, selection.head, object, around) {
+                Some(range) => {
+                    found = true;
+                    if selection.anchor <= selection.head {
+                        Selection {
+                            anchor: range.start,
+                            head: range.end,
+                        }
+                    } else {
+                        Selection {
+                            anchor: range.end,
+                            head: range.start,
+                        }
                     }
                 }
-            }
-            None => selection,
-        })
+                None => selection,
+            },
+        )
         .collect();
     found.then_some(next)
 }
@@ -335,23 +350,47 @@ mod tests {
     }
 
     #[test]
-    fn quotes_pair_on_the_cursor_line_only() {
+    fn quotes_pair_with_the_nearest_quote_on_each_side() {
         // say "hi" and 'x'
         let text = rope("say \"hi\" and 'x'");
         assert_eq!(object_range(&text, 5, '"', false), Some(5..7));
         assert_eq!(object_range(&text, 5, '"', true), Some(4..8));
         assert_eq!(object_range(&text, 14, '\'', false), Some(14..15));
-        assert_eq!(object_range(&text, 8, '"', false), None);
+        // No quote after the cursor, so there is no pair.
+        assert_eq!(object_range(&text, 10, '"', false), None);
+        // Pairs may span lines, as in Helix.
         let multi = rope("\"a\nb\"");
-        assert_eq!(object_range(&multi, 1, '"', false), None);
+        assert_eq!(object_range(&multi, 1, '"', false), Some(1..4));
     }
 
     #[test]
-    fn escaped_quotes_do_not_close_the_pair() {
-        // "a\"b" c
+    fn escapes_are_ignored_like_helix() {
+        // "a\"b" c: the escaped quote closes the pair.
         let text = rope("\"a\\\"b\" c");
-        assert_eq!(object_range(&text, 1, '"', false), Some(1..5));
-        assert_eq!(object_range(&text, 1, '"', true), Some(0..6));
+        assert_eq!(object_range(&text, 1, '"', false), Some(1..3));
+        assert_eq!(object_range(&text, 1, '"', true), Some(0..4));
+    }
+
+    #[test]
+    fn colon_pairs_with_the_nearest_colon_on_each_side() {
+        // ::abc::
+        let text = rope("::abc::");
+        assert_eq!(object_range(&text, 3, ':', false), Some(2..5));
+        assert_eq!(object_range(&text, 3, ':', true), Some(1..6));
+        // On a delimiter, the pair goes to the next one.
+        assert_eq!(object_range(&text, 0, ':', false), Some(1..1));
+    }
+
+    #[test]
+    fn any_other_character_pairs_with_itself() {
+        // a-b-c|d|e
+        let text = rope("a-b-c|d|e");
+        assert_eq!(object_range(&text, 2, '-', false), Some(2..3));
+        assert_eq!(object_range(&text, 2, '-', true), Some(1..4));
+        assert_eq!(object_range(&text, 6, '|', false), Some(6..7));
+        // Before the first `-` or after the last `|` there is no pair.
+        assert_eq!(object_range(&text, 0, '-', false), None);
+        assert_eq!(object_range(&text, 8, '|', false), None);
     }
 
     #[test]

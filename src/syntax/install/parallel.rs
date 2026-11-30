@@ -1,12 +1,6 @@
 //! Bounded worker pool used to install several grammars at once.
 
-use std::{
-    env,
-    num::NonZeroUsize,
-    panic,
-    sync::Mutex,
-    thread,
-};
+use std::{env, num::NonZeroUsize, panic, sync::Mutex, thread};
 
 /// Environment variable that overrides the number of parallel grammar installs.
 pub const JOBS_ENV: &str = "JOBS";
@@ -67,7 +61,10 @@ where
                     loop {
                         // The guard is a temporary of this statement, so the lock is released
                         // before the job runs.
-                        let next = queue.lock().unwrap_or_else(|poison| poison.into_inner()).next();
+                        let next = queue
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .next();
                         let Some((index, item)) = next else { break };
                         done.push((index, f(index, item)));
                     }
@@ -77,7 +74,11 @@ where
             .collect();
         handles
             .into_iter()
-            .flat_map(|handle| handle.join().unwrap_or_else(|panic| panic::resume_unwind(panic)))
+            .flat_map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| panic::resume_unwind(panic))
+            })
             .collect()
     });
     done.sort_by_key(|(index, _)| *index);

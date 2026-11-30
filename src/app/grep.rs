@@ -168,36 +168,32 @@ fn run_worker(jobs: mpsc::Receiver<Job>, events: mpsc::Sender<Event>, latest: Ar
 }
 
 fn run_job(job: &Job, latest: &AtomicU64, events: &mpsc::Sender<Event>) {
+    let cancelled = || latest.load(Ordering::SeqCst) != job.id;
     let mut found = 0;
-    for path in &job.files {
-        if latest.load(Ordering::SeqCst) != job.id {
+    let mut capped = false;
+    'files: for path in &job.files {
+        if cancelled() {
             return;
         }
         // One extra match is asked for, so a full list can tell it has more.
-        let cancelled = || latest.load(Ordering::SeqCst) != job.id;
         for hit in search_file(path, &job.regex, MAX_MATCHES + 1 - found, cancelled) {
             if found == MAX_MATCHES {
-                let _ = events.send(Event::Done {
-                    job: job.id,
-                    capped: true,
-                });
-                return;
+                capped = true;
+                break 'files;
             }
             found += 1;
-            if events
-                .send(Event::Match {
-                    job: job.id,
-                    found: hit,
-                })
-                .is_err()
-            {
+            let event = Event::Match {
+                job: job.id,
+                found: hit,
+            };
+            if events.send(event).is_err() {
                 return;
             }
         }
     }
     let _ = events.send(Event::Done {
         job: job.id,
-        capped: false,
+        capped,
     });
 }
 
@@ -255,7 +251,10 @@ mod tests {
         while grep.is_searching() {
             grep.poll();
             thread::sleep(Duration::from_millis(5));
-            assert!(start.elapsed() < Duration::from_secs(20), "search did not finish");
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "search did not finish"
+            );
         }
         grep.poll();
     }

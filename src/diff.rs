@@ -91,9 +91,10 @@ impl LineDiff {
         });
         // A deletion point at this line yields to a changed range that starts on the same line.
         if self.hunks.get(next).is_some_and(|hunk| hunk.new.is_empty())
-            && self.hunks.get(next + 1).is_some_and(|hunk| {
-                hunk.tag != DiffTag::Equal && hunk.new.contains(&line)
-            })
+            && self
+                .hunks
+                .get(next + 1)
+                .is_some_and(|hunk| hunk.tag != DiffTag::Equal && hunk.new.contains(&line))
         {
             next += 1;
         }
@@ -145,7 +146,12 @@ impl Alignment {
         let runs = diff
             .hunks
             .iter()
-            .map(|hunk| ([hunk.old.clone(), hunk.new.clone()], hunk.tag != DiffTag::Equal))
+            .map(|hunk| {
+                (
+                    [hunk.old.clone(), hunk.new.clone()],
+                    hunk.tag != DiffTag::Equal,
+                )
+            })
             .chain(std::iter::once((tail, false)))
             .filter(|(lines, _)| lines.iter().any(|range| !range.is_empty()))
             .map(|(lines, changed)| {

@@ -197,15 +197,19 @@ const fn starts_with(bytes: &[u8], prefix: &[u8]) -> bool {
 /// `buffer:close` becomes `Buffer: Close`.
 fn label_from_id(id: &str) -> String {
     let (category, name) = id.split_once(':').unwrap_or(("", id));
-    let title = name.split('_').map(capitalize).collect::<Vec<_>>().join(" ");
+    let title = name
+        .split('_')
+        .map(capitalize)
+        .collect::<Vec<_>>()
+        .join(" ");
     format!("{}: {title}", capitalize(category))
 }
 
 fn capitalize(word: &str) -> String {
     let mut chars = word.chars();
-    chars
-        .next()
-        .map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
 }
 
 #[cfg(test)]
@@ -256,7 +260,10 @@ mod tests {
         assert_eq!(builtin("edit:copy").behavior(false), "Copy cursor lines");
         assert_eq!(builtin("edit:copy").behavior(true), "Copy selected ranges");
         assert_eq!(builtin("edit:backspace").behavior(false), "Edit: Backspace");
-        assert_eq!(builtin("edit:backspace").behavior(true), "Delete selected ranges");
+        assert_eq!(
+            builtin("edit:backspace").behavior(true),
+            "Delete selected ranges"
+        );
     }
 
     #[test]

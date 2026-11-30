@@ -77,7 +77,9 @@ fn parse_theme_file(path: &Path) -> (Result<String, String>, toml::Table) {
 
 impl Theme {
     pub fn load(name: &str, files: Vec<ThemeFile>) -> Result<Self, String> {
-        let found = files.into_iter().find(|file| file.name.as_deref() == Ok(name));
+        let found = files
+            .into_iter()
+            .find(|file| file.name.as_deref() == Ok(name));
         match found {
             Some(file) => Self::with_overrides(file.styles)
                 .map_err(|error| format!("{}: {name}: {error}", file.path.display())),
@@ -145,6 +147,11 @@ impl Theme {
         };
         self.lookup(alias)
             .filter(|style| *style != TextStyle::default())
+    }
+
+    /// The style of `scope` as `T`, or `fallback` when the theme has none for it.
+    pub fn style_or<T: From<TextStyle>>(&self, scope: &str, fallback: T) -> T {
+        self.style(scope).map_or(fallback, T::from)
     }
 
     fn lookup(&self, mut scope: &str) -> Option<TextStyle> {
@@ -538,14 +545,21 @@ mod tests {
         )
         .unwrap();
         let theme = Theme::with_overrides(user).unwrap();
-        assert_eq!(sgr(theme.style("file_list.directory").unwrap(), true), "\x1b[0;31m");
+        assert_eq!(
+            sgr(theme.style("file_list.directory").unwrap(), true),
+            "\x1b[0;31m"
+        );
         assert_eq!(sgr(theme.style("markup.link").unwrap(), true), "\x1b[0;36m");
         // Groups from the built-in file still apply.
         assert!(theme.style("file_list.symlink").is_some());
         // Nested dotted names and grouped tables mean the same thing.
-        let dotted: toml::Table = toml::from_str("\"file_list.directory\" = { fg = \"red\" }").unwrap();
+        let dotted: toml::Table =
+            toml::from_str("\"file_list.directory\" = { fg = \"red\" }").unwrap();
         let theme = Theme::with_overrides(dotted).unwrap();
-        assert_eq!(sgr(theme.style("file_list.directory").unwrap(), true), "\x1b[0;31m");
+        assert_eq!(
+            sgr(theme.style("file_list.directory").unwrap(), true),
+            "\x1b[0;31m"
+        );
     }
 
     #[test]
@@ -562,17 +576,29 @@ mod tests {
         assert_eq!(sgr(theme.style("type").unwrap(), true), "\x1b[0;4:4m");
         // The built-in diagnostics underline: errors curl, hints dotted.
         let defaults = Theme::with_overrides(toml::Table::new()).unwrap();
-        let error = defaults.style("diagnostic.error").unwrap().underline().unwrap();
+        let error = defaults
+            .style("diagnostic.error")
+            .unwrap()
+            .underline()
+            .unwrap();
         assert_eq!(error.shape, UnderlineShape::Curl);
         assert_eq!(error.color, Some(Color::Ansi(1)));
-        let hint = defaults.style("diagnostic.hint").unwrap().underline().unwrap();
+        let hint = defaults
+            .style("diagnostic.hint")
+            .unwrap()
+            .underline()
+            .unwrap();
         assert_eq!(hint.shape, UnderlineShape::Dotted);
-        assert_eq!(sgr(defaults.style("diagnostic.hint").unwrap(), true), "\x1b[0;4:4;58;5;8;32m");
+        assert_eq!(
+            sgr(defaults.style("diagnostic.hint").unwrap(), true),
+            "\x1b[0;4:4;58;5;8;32m"
+        );
     }
 
     #[test]
     fn unknown_style_keys_are_errors() {
-        let user: toml::Table = toml::from_str("\"keyword\" = { fg = \"red\", underline = true }").unwrap();
+        let user: toml::Table =
+            toml::from_str("\"keyword\" = { fg = \"red\", underline = true }").unwrap();
         assert!(Theme::with_overrides(user).is_err());
     }
 

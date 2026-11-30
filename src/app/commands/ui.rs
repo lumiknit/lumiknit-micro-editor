@@ -28,7 +28,11 @@ pub const COMMANDS: &[Def] = &[
         },
         ..PLAIN
     },
-    Def { id: "pane:close", run: |app| app.close_pane(), ..PLAIN },
+    Def {
+        id: "pane:close",
+        run: |app| app.close_pane(),
+        ..PLAIN
+    },
     Def {
         id: "view:redraw",
         run: |app| {

@@ -111,11 +111,6 @@ pub(super) enum LastPart {
     Exit,
 }
 
-/// One run of the command: the char range it reads (and replaces or follows).
-struct Run {
-    range: Range<usize>,
-}
-
 pub(super) struct Job {
     id: u64,
     /// Name shown in notices.
@@ -129,7 +124,7 @@ pub(super) struct Job {
     text: Rope,
     /// One run per selection. Runs go one after another, and the next starts when the
     /// previous one exits. Most jobs have a single run.
-    runs: Vec<Run>,
+    runs: Vec<Range<usize>>,
     /// Finished runs, in order. Stops at the first failure.
     done: Vec<Output>,
     directory: PathBuf,
@@ -142,7 +137,7 @@ impl Job {
     /// Stdin for run `index`: the buffer text and the range to write. `None` when the
     /// command takes no stdin.
     fn stdin(&self, index: usize) -> Option<(Rope, Range<usize>)> {
-        stdin_for(&self.options, &self.text, self.runs[index].range.clone())
+        stdin_for(&self.options, &self.text, self.runs[index].clone())
     }
 
     fn kill(&self) {
@@ -226,7 +221,6 @@ impl App {
             StdinSource::Selection if primary.is_empty() => vec![whole],
             StdinSource::Selection | StdinSource::None => vec![primary],
         };
-        let runs: Vec<Run> = ranges.into_iter().map(|range| Run { range }).collect();
         let directory = buffer
             .path
             .as_deref()
@@ -237,7 +231,7 @@ impl App {
             .unwrap_or_else(|| PathBuf::from("."));
 
         let id = self.shell.next_id;
-        let stdin = stdin_for(&options, &text, runs[0].range.clone());
+        let stdin = stdin_for(&options, &text, ranges[0].clone());
         let (pid, child) = self.launch(id, &cmd, &directory, stdin)?;
         self.shell.next_id += 1;
         self.job_notice(id, format!("running: {label}"));
@@ -248,7 +242,7 @@ impl App {
             options,
             ticket,
             text,
-            runs,
+            runs: ranges,
             done: Vec::new(),
             directory,
             pid,
@@ -345,7 +339,6 @@ impl App {
 
     fn finish_shell(&mut self, job: Job) {
         let total = job.runs.len();
-        let multi = total > 1;
         // The first run that failed. A non-zero exit counts here even when it is not checked.
         let failure = job
             .done
@@ -355,7 +348,7 @@ impl App {
         if let Some((index, output)) = failure {
             self.report_failure(&job, index, output);
         }
-        let status = if multi {
+        let status = if total > 1 {
             job.done
                 .iter()
                 .enumerate()
@@ -449,7 +442,7 @@ impl App {
             return;
         };
         let buffer = &self.documents[index].buffer;
-        let whole = job.runs.len() == 1 && job.runs[0].range == (0..buffer.text().len_chars());
+        let whole = job.runs.len() == 1 && job.runs[0] == (0..buffer.text().len_chars());
         let edits: Vec<(Range<usize>, String)> = match job.options.output {
             OutputMode::Replace if whole => super::formatter::external_edit(buffer, &stdouts[0]),
             OutputMode::Replace | OutputMode::Append => job
@@ -459,9 +452,9 @@ impl App {
                 .map(|(run, stdout)| {
                     let text = buffer.normalize_newlines(stdout);
                     if job.options.output == OutputMode::Replace {
-                        (run.range.clone(), text)
+                        (run.clone(), text)
                     } else {
-                        (run.range.end..run.range.end, text)
+                        (run.end..run.end, text)
                     }
                 })
                 .collect(),
@@ -624,13 +617,19 @@ fn read_all(source: Option<impl Read>) -> String {
 /// selections gets a header line, so the parts can be told apart.
 fn joined_parts(done: &[Output], total: usize, part: impl Fn(&Output) -> &str) -> String {
     if total <= 1 {
-        return done.first().map_or_else(String::new, |output| part(output).to_owned());
+        return done
+            .first()
+            .map_or_else(String::new, |output| part(output).to_owned());
     }
     done.iter()
         .enumerate()
         .map(|(index, output)| {
             let text = part(output);
-            let newline = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+            let newline = if text.is_empty() || text.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
             format!("--- selection {}/{total} ---\n{text}{newline}", index + 1)
         })
         .collect()
@@ -675,7 +674,10 @@ mod tests {
 
     #[test]
     fn quoting_survives_spaces_and_quotes() {
-        assert_eq!(shell_quote("a b"), if cfg!(windows) { "\"a b\"" } else { "'a b'" });
+        assert_eq!(
+            shell_quote("a b"),
+            if cfg!(windows) { "\"a b\"" } else { "'a b'" }
+        );
         if !cfg!(windows) {
             assert_eq!(shell_quote("it's"), "'it'\\''s'");
         }
@@ -778,7 +780,11 @@ mod tests {
         app.paste("d");
         wait_for_job(&mut app);
         assert_eq!(app.buffer().text().to_string(), "abcd");
-        assert!(app.notices().iter().any(|notice| notice.text.contains("output discarded")));
+        assert!(
+            app.notices()
+                .iter()
+                .any(|notice| notice.text.contains("output discarded"))
+        );
 
         app.start_shell(
             "bad".into(),
@@ -788,7 +794,11 @@ mod tests {
         .unwrap();
         wait_for_job(&mut app);
         assert_eq!(app.buffer().text().to_string(), "abcd");
-        assert!(app.notices().iter().any(|notice| notice.text.contains("bad: bad")));
+        assert!(
+            app.notices()
+                .iter()
+                .any(|notice| notice.text.contains("bad: bad"))
+        );
     }
 
     /// Runs jobs until none is left. A job with several selections polls more than once.
@@ -818,7 +828,10 @@ mod tests {
         wait_for_all_jobs(&mut app);
         assert_eq!(app.buffer().text().to_string(), "xAB yCD");
         let last = app.shell.last.as_ref().unwrap();
-        assert_eq!(last.stdout, "--- selection 1/2 ---\nAB\n--- selection 2/2 ---\nCD\n");
+        assert_eq!(
+            last.stdout,
+            "--- selection 1/2 ---\nAB\n--- selection 2/2 ---\nCD\n"
+        );
         app.buffer_mut().history(false).unwrap();
         assert_eq!(app.buffer().text().to_string(), "xab ycd");
     }
@@ -832,7 +845,8 @@ mod tests {
             Selection { anchor: 1, head: 3 },
             Selection { anchor: 5, head: 7 },
         ]);
-        let script = "read x; if [ \"$x\" = cd ]; then echo nope >&2; exit 2; fi; echo \"$x\" | tr a-z A-Z";
+        let script =
+            "read x; if [ \"$x\" = cd ]; then echo nope >&2; exit 2; fi; echo \"$x\" | tr a-z A-Z";
         app.start_shell("pick".into(), script.into(), ShellOptions::pipe())
             .unwrap();
         wait_for_all_jobs(&mut app);

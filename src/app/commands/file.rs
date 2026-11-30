@@ -37,17 +37,33 @@ pub fn close_all_buffers(app: &mut App) -> Result<(), String> {
 
 /// One row of a buffer list: the buffer's name and a preview of its text. Picking it runs
 /// `action` with the document index.
-fn buffer_item(
-    app: &App,
-    index: usize,
-    action: fn(&mut App, usize) -> Result<(), String>,
-) -> Item {
+fn buffer_item(app: &App, index: usize, action: fn(&mut App, usize) -> Result<(), String>) -> Item {
     Item {
         label: crate::app::buffer_label(&app.documents[index]),
         detail: None,
         kind: None,
         preview: Some(Preview::Buffer(index)),
         action: Box::new(move |app: &mut App| action(app, index)),
+    }
+}
+
+/// Whether any open buffer has unsaved changes.
+fn any_dirty(app: &App) -> bool {
+    app.documents.iter().any(|document| document.buffer.dirty())
+}
+
+/// Asks `confirm` first when `dirty`. Otherwise runs `otherwise` now.
+fn unless_dirty(
+    app: &mut App,
+    dirty: bool,
+    confirm: Confirm,
+    otherwise: impl FnOnce(&mut App) -> Result<(), String>,
+) -> Result<(), String> {
+    if dirty {
+        app.popup = Some(Popup::Confirm(confirm));
+        Ok(())
+    } else {
+        otherwise(app)
     }
 }
 
@@ -81,16 +97,16 @@ pub const COMMANDS: &[Def] = &[
     Def {
         id: "buffer:close_all",
         run: |app| {
-            if app.documents.iter().any(|document| document.buffer.dirty()) {
-                app.popup = Some(Popup::Confirm(Confirm::CloseAll));
-                Ok(())
-            } else {
-                close_all_buffers(app)
-            }
+            let dirty = any_dirty(app);
+            unless_dirty(app, dirty, Confirm::CloseAll, close_all_buffers)
         },
         ..PLAIN
     },
-    Def { id: "file:open", run: |app| app.explorer(false), ..PLAIN },
+    Def {
+        id: "file:open",
+        run: |app| app.explorer(false),
+        ..PLAIN
+    },
     Def {
         id: "buffer:switch",
         run: |app| {
@@ -154,12 +170,8 @@ pub const COMMANDS: &[Def] = &[
             if app.showing_saved(app.active_pane()) {
                 return Err("Saved version is read-only".into());
             }
-            if app.buffer().dirty() {
-                app.popup = Some(Popup::Confirm(Confirm::CloseBuffer));
-                Ok(())
-            } else {
-                app.close_buffer()
-            }
+            let dirty = app.buffer().dirty();
+            unless_dirty(app, dirty, Confirm::CloseBuffer, App::close_buffer)
         },
         ..PLAIN
     },
@@ -168,12 +180,10 @@ pub const COMMANDS: &[Def] = &[
         run: |app| {
             app.require_writable()?;
             app.require_path()?;
-            if app.buffer().dirty() {
-                app.popup = Some(Popup::Confirm(Confirm::Reload));
-                Ok(())
-            } else {
-                app.reload_buffers(Some(app.active_document()))
-            }
+            let dirty = app.buffer().dirty();
+            unless_dirty(app, dirty, Confirm::Reload, |app| {
+                app.reload_buffers(Some(app.active_document()), None)
+            })
         },
         ..PLAIN
     },
@@ -184,12 +194,9 @@ pub const COMMANDS: &[Def] = &[
                 .documents
                 .iter()
                 .any(|doc| doc.buffer.path.is_some() && doc.buffer.dirty());
-            if dirty {
-                app.popup = Some(Popup::Confirm(Confirm::ReloadAll));
-                Ok(())
-            } else {
-                app.reload_buffers(None)
-            }
+            unless_dirty(app, dirty, Confirm::ReloadAll, |app| {
+                app.reload_buffers(None, None)
+            })
         },
         ..PLAIN
     },
@@ -274,8 +281,16 @@ pub const COMMANDS: &[Def] = &[
         },
         ..PLAIN
     },
-    Def { id: "file:save_all", run: |app| app.save_all(), ..PLAIN },
-    Def { id: "file:save_all_quit", run: |app| app.save_all_and_quit(), ..PLAIN },
+    Def {
+        id: "file:save_all",
+        run: |app| app.save_all(),
+        ..PLAIN
+    },
+    Def {
+        id: "file:save_all_quit",
+        run: |app| app.save_all_and_quit(),
+        ..PLAIN
+    },
     Def {
         id: "file:overwrite",
         run: |app| {
@@ -303,9 +318,7 @@ pub const COMMANDS: &[Def] = &[
             }
             let items = indices
                 .into_iter()
-                .map(|index| {
-                    buffer_item(app, index, |app, index| app.compare_buffer(index))
-                })
+                .map(|index| buffer_item(app, index, |app, index| app.compare_buffer(index)))
                 .collect();
             app.menu(List::new("Compare with buffer", Body::Fixed(items)).in_corner());
             Ok(())
@@ -315,12 +328,11 @@ pub const COMMANDS: &[Def] = &[
     Def {
         id: "app:quit",
         run: |app| {
-            if app.documents.iter().any(|document| document.buffer.dirty()) {
-                app.popup = Some(Popup::Confirm(Confirm::Quit));
-            } else {
+            let dirty = any_dirty(app);
+            unless_dirty(app, dirty, Confirm::Quit, |app| {
                 app.quit = true;
-            }
-            Ok(())
+                Ok(())
+            })
         },
         ..PLAIN
     },

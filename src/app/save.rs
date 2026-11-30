@@ -50,36 +50,29 @@ impl App {
         }
     }
 
+    /// A request to save the active document to its own path.
+    fn active_save_request(&self, after: AfterSave) -> Result<SaveRequest, String> {
+        Ok(self.save_request(self.active_document(), self.require_path()?, after))
+    }
+
     pub(super) fn save_current(&mut self, path: PathBuf) -> Result<(), String> {
         let request = self.save_request(self.active_document(), path, AfterSave::Stay);
         self.start_save(request)
     }
 
     pub(super) fn save_with_encoding(&mut self, encoding: TextEncoding) -> Result<(), String> {
-        let mut request = self.save_request(
-            self.active_document(),
-            self.require_path()?,
-            AfterSave::Stay,
-        );
+        let mut request = self.active_save_request(AfterSave::Stay)?;
         request.encoding = encoding;
         self.start_save(request)
     }
 
     pub(super) fn save_and_close(&mut self) -> Result<(), String> {
-        let request = self.save_request(
-            self.active_document(),
-            self.require_path()?,
-            AfterSave::Close,
-        );
+        let request = self.active_save_request(AfterSave::Close)?;
         self.start_save(request)
     }
 
     pub(super) fn ask_overwrite(&mut self) -> Result<(), String> {
-        let request = self.save_request(
-            self.active_document(),
-            self.require_path()?,
-            AfterSave::Stay,
-        );
+        let request = self.active_save_request(AfterSave::Stay)?;
         self.check_save_pending()?;
         self.confirm_overwrite(request);
         Ok(())

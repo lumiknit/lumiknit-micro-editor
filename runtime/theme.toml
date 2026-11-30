@@ -78,7 +78,10 @@ name = "default"
 # Usage and key hints, such as the hidden-files toggle on a finder's bottom border.
 "popup.hint" = { modifiers = ["dim"] }
 "notification" = { fg = "white", bg = "black" }
-# Search matches marked with the mark key (ctrl+d in the search bar).
+# Search matches in the buffer (ctrl+f): the other matches, the current one, and the ones
+# marked with the mark key (ctrl+d in the search bar).
+"search.match" = { fg = "white", bg = "gray" }
+"search.current" = { fg = "white", bg = "blue", modifiers = ["bold"] }
 "search.marked" = { fg = "black", bg = "magenta" }
 # The buffer state marker before a path: `*` modified, `%` read-only.
 "status.modified" = { fg = "yellow" }

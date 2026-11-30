@@ -18,7 +18,6 @@ impl TextEdit {
 
     /// Like `new`, for callers that already know the replacement's char length.
     pub fn with_len(range: Range<usize>, replacement: Replacement, inserted: usize) -> Self {
-        debug_assert_eq!(inserted, replacement.len_chars());
         Self {
             range,
             replacement,
@@ -45,6 +44,8 @@ impl Replacement {
         }
     }
 
+    /// Char count of the replacement. O(n) for text, so only tests use it.
+    #[cfg(test)]
     pub fn len_chars(&self) -> usize {
         match self {
             Self::Empty => 0,
@@ -127,9 +128,7 @@ impl ChangeSet {
 pub fn validate_sorted(edits: &mut [(Range<usize>, String)]) -> Result<(), &'static str> {
     edits.sort_by_key(|(range, _)| (range.start, range.end));
     if edits.iter().any(|(range, _)| range.start > range.end)
-        || edits
-            .windows(2)
-            .any(|pair| pair[0].0.end > pair[1].0.start)
+        || edits.windows(2).any(|pair| pair[0].0.end > pair[1].0.start)
     {
         return Err("edits overlap or are reversed");
     }

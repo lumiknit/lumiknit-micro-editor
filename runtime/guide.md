@@ -74,6 +74,11 @@ stops after 20,000 files or 300 ms, and lu warns `Workspace listing truncated at
 It never enters `/proc`, `/sys`, or `/dev`, and it does not follow symlinked folders. Start
 lu in a project folder to list its files completely.
 
+In a wide terminal (100 columns or more), the finder shows a preview of the selected entry
+beside the list. A grep result or a `main.go:34` entry previews the file around that line,
+with the line centered and highlighted. Other entries preview the top of the file. Long
+preview lines are cut at the pane's edge unless `[finder] preview_wrap = true`.
+
 `Ctrl+.` shows or hides ignored and hidden files. The bottom border of the finder
 and the explorer shows whether they are on. The query row counts `matched / total`.
 Grep shows `searching… N` while it runs and `N+` when it stops at 1000 matches.
@@ -182,12 +187,15 @@ formats the document. A server that does not offer a feature shows a warning.
 | Keys | Command | Action |
 | --- | --- | --- |
 | `Ctrl+L H` | `lsp:hover` | Show the hover text next to the cursor. The next key closes it. |
+| `Ctrl+L K` | `lsp:signature_help` | Show the signature of the call at the cursor, with the active parameter in brackets. The next key closes it. Manual only. |
 | `Ctrl+L D` | `lsp:goto_definition` | Go to the definition. Several results open a list. |
 | `Ctrl+L F` | `lsp:references` | List the references. Pick one to jump to it. |
 | `Ctrl+L R` | `lsp:rename` | Rename the symbol under the cursor. The prompt starts with the word. |
 | `Ctrl+L A` | `lsp:code_action` | List the code actions for the cursor or selection, with the diagnostics there. |
 | `Ctrl+L S` | `lsp:document_symbols` | Document symbols (the `@` palette). |
 | `Ctrl+L E` | `lsp:diagnostics` | List the diagnostics. |
+| `Ctrl+L N` | `lsp:next_diagnostic` | Move the cursor to the next diagnostic, wrapping at the end. Its message shows in the notices. |
+| `Ctrl+L P` | `lsp:prev_diagnostic` | Move the cursor to the previous diagnostic, wrapping at the start. Its message shows in the notices. |
 | `Ctrl+L L` | `lsp:restart_servers` | Restart the language servers. |
 | `Ctrl+L =` | `edit:format` | Format the document. |
 
@@ -578,6 +586,9 @@ by key, and an array replaces the value before it:
 
 A buffer with no language gets only layers 1 and 2. The settings are applied again when the
 language changes, with `>buffer:set_language`.
+
+`[finder]` holds `preview_wrap` (default `false`). When `true`, long lines in the finder's
+preview pane wrap onto more rows. When `false`, each line is cut at the pane's edge.
 
 `[ui]` sets the status line with `status_bar_left` and `status_bar_right`. The items are
 `path`, `file`, `pos`, `indent_style`, `goto_palette`, `lsp`, `diagnostics`, `selections`,

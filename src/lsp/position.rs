@@ -36,11 +36,7 @@ impl Positions {
     /// no text the positions refer to ever contained one. Passing true is always correct,
     /// just slower.
     pub fn new(encoding: Encoding, lone_cr: bool) -> Self {
-        let lines = if lone_cr {
-            Lines::LoneCr
-        } else {
-            Lines::Ropey
-        };
+        let lines = if lone_cr { Lines::LoneCr } else { Lines::Ropey };
         Self { encoding, lines }
     }
 
@@ -239,7 +235,8 @@ mod tests {
         );
         assert_eq!(replay(original.clone(), &changes), updated);
         let undo = buffer.history(false).unwrap();
-        let undo_changes = Positions::of(Encoding::Utf16, &undo.before).changes(&undo, buffer.text());
+        let undo_changes =
+            Positions::of(Encoding::Utf16, &undo.before).changes(&undo, buffer.text());
         assert_eq!(replay(updated, &undo_changes), original);
     }
 

@@ -15,7 +15,13 @@ pub const COMMANDS: &[Def] = &[
     Def {
         id: "shell:run_selection",
         label: Some("Run Selection as Shell Script"),
-        run: |app| app.start_shell("Run selection".into(), "sh".into(), ShellOptions::run_selection()),
+        run: |app| {
+            app.start_shell(
+                "Run selection".into(),
+                "sh".into(),
+                ShellOptions::run_selection(),
+            )
+        },
         ..PLAIN
     },
     Def {
@@ -34,7 +40,19 @@ pub const COMMANDS: &[Def] = &[
         },
         ..PLAIN
     },
-    Def { id: "shell:last_stdout", run: |app| app.show_shell_output(LastPart::Stdout), ..PLAIN },
-    Def { id: "shell:last_stderr", run: |app| app.show_shell_output(LastPart::Stderr), ..PLAIN },
-    Def { id: "shell:last_exit", run: |app| app.show_shell_output(LastPart::Exit), ..PLAIN },
+    Def {
+        id: "shell:last_stdout",
+        run: |app| app.show_shell_output(LastPart::Stdout),
+        ..PLAIN
+    },
+    Def {
+        id: "shell:last_stderr",
+        run: |app| app.show_shell_output(LastPart::Stderr),
+        ..PLAIN
+    },
+    Def {
+        id: "shell:last_exit",
+        run: |app| app.show_shell_output(LastPart::Exit),
+        ..PLAIN
+    },
 ];

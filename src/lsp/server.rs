@@ -29,6 +29,7 @@ pub(super) struct Capabilities {
     pub(super) completion: bool,
     pub(super) completion_triggers: Vec<String>,
     pub(super) hover: bool,
+    pub(super) signature_help: bool,
     pub(super) rename: bool,
     pub(super) references: bool,
     pub(super) code_action: bool,
@@ -73,6 +74,7 @@ impl Capabilities {
             )
             .unwrap_or_default(),
             hover: provides(&result["hoverProvider"]),
+            signature_help: provides(&result["signatureHelpProvider"]),
             rename: provides(&result["renameProvider"]),
             references: provides(&result["referencesProvider"]),
             code_action: provides(&result["codeActionProvider"]),
@@ -144,6 +146,13 @@ impl Server {
                         "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
                         "formatting": { "dynamicRegistration": false },
                         "hover": { "contentFormat": ["markdown", "plaintext"] },
+                        "signatureHelp": {
+                            "signatureInformation": {
+                                "documentationFormat": ["markdown", "plaintext"],
+                                "parameterInformation": { "labelOffsetSupport": true },
+                                "activeParameterSupport": true
+                            }
+                        },
                         "rename": { "prepareSupport": false },
                         "references": {},
                         "codeAction": {

@@ -73,7 +73,7 @@ pub(super) fn status_row(
             .filter_map(|&item| {
                 let entry = match item {
                     StatusItem::File | StatusItem::Path => {
-                        file_entry(buffer,full_path && matches!(item, StatusItem::Path), cwd)
+                        file_entry(buffer, full_path && matches!(item, StatusItem::Path), cwd)
                     }
                     StatusItem::Pos => Entry::plain(format!("{}:{}", line + 1, column + 1)),
                     StatusItem::IndentStyle => Entry::plain(indent_text(buffer.indentation())),
@@ -220,7 +220,11 @@ fn paint(row: &mut Row, hits: &mut StatusHits, entries: &[Entry], end: usize, st
 }
 
 fn indent_text(indent: Indentation) -> String {
-    format!("{} {}", if indent.tabs { "Tab" } else { "Spc" }, indent.width)
+    format!(
+        "{} {}",
+        if indent.tabs { "Tab" } else { "Spc" },
+        indent.width
+    )
 }
 
 /// The buffer's state marker, then its name or path. `full_path` shows the path relative to

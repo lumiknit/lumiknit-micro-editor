@@ -10,7 +10,7 @@ use crate::{
     text::{Glyph, LineLayout},
     theme::{TextStyle, Theme, Underline},
 };
-use std::{ops::Range, rc::Rc};
+use std::{cell::RefCell, ops::Range, rc::Rc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Geometry {
@@ -75,13 +75,50 @@ pub(super) struct EditorRows<'a> {
     whitespace_style: Option<TextStyle>,
     /// Style of the search matches the user marked.
     marked_style: Option<TextStyle>,
+    /// Styles of the other search matches and of the current one.
+    match_style: Option<TextStyle>,
+    current_style: Option<TextStyle>,
+    /// Reused for every row so that cache hits do not allocate.
+    scratch: RefCell<RowInput>,
 }
 
-#[derive(PartialEq, Eq)]
+/// A gutter marker. Its glyph is looked up from the gutter options when painting,
+/// so building a row input needs no string.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    Diagnostic(Severity),
+    Change(LineChange),
+}
+
+impl Mark {
+    fn glyph(self, gutter: &GutterOptions) -> &str {
+        match self {
+            Mark::Diagnostic(Severity::Error) => &gutter.error,
+            Mark::Diagnostic(Severity::Warning) => &gutter.warning,
+            Mark::Diagnostic(Severity::Info) => &gutter.info,
+            Mark::Diagnostic(Severity::Hint) => &gutter.hint,
+            Mark::Change(LineChange::Added) => &gutter.added,
+            Mark::Change(LineChange::Modified) => &gutter.modified,
+            Mark::Change(LineChange::Deleted) => &gutter.deleted,
+        }
+    }
+}
+
+/// The theme scope of a diagnostic severity.
+fn diagnostic_scope(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Error => "diagnostic.error",
+        Severity::Warning => "diagnostic.warning",
+        Severity::Info => "diagnostic.info",
+        Severity::Hint => "diagnostic.hint",
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
 struct RowInput {
     number: Option<usize>,
-    diagnostic: Option<(String, Style)>,
-    change: Option<(String, Style)>,
+    diagnostic: Option<(Mark, Style)>,
+    change: Option<(Mark, Style)>,
     selections: Vec<Range<usize>>,
     cursors: Vec<usize>,
     syntax: Vec<(Range<usize>, TextStyle)>,
@@ -91,6 +128,8 @@ struct RowInput {
     bracket_style: Option<TextStyle>,
     whitespace_style: Option<TextStyle>,
     marked_style: Option<TextStyle>,
+    match_style: Option<TextStyle>,
+    current_style: Option<TextStyle>,
 }
 
 pub(super) struct CachedRow {
@@ -127,6 +166,8 @@ impl<'a> EditorRows<'a> {
         secondary.sort_unstable();
         let whitespace_style = parts.theme.style("ui.whitespace");
         let marked_style = parts.theme.style("ui.search.marked");
+        let match_style = parts.theme.style("ui.search.match");
+        let current_style = parts.theme.style("ui.search.current");
         let bracket_style = parts.theme.style("ui.bracket_match");
         let brackets = match (parts.search, bracket_style) {
             (None, Some(_)) => parts
@@ -141,6 +182,8 @@ impl<'a> EditorRows<'a> {
             bracket_style,
             whitespace_style,
             marked_style,
+            match_style,
+            current_style,
             buffer: parts.buffer,
             current_line: cursor_line,
             numbers: parts.options.line_numbers,
@@ -154,6 +197,7 @@ impl<'a> EditorRows<'a> {
             git_diff: parts.git_diff,
             saved_diff: parts.saved_diff,
             gutter: &parts.options.gutter,
+            scratch: RefCell::default(),
         }
     }
 
@@ -163,10 +207,11 @@ impl<'a> EditorRows<'a> {
         geometry: Geometry,
         previous: Option<&CachedRow>,
     ) -> CachedRow {
-        let input = self.input(visual, geometry);
+        let mut input = self.scratch.borrow_mut();
+        self.fill(visual, geometry, &mut input);
         if let Some(previous) = previous
             && previous.same_layout(visual)
-            && *previous.input == input
+            && *previous.input == *input
         {
             return CachedRow {
                 input: previous.input.clone(),
@@ -175,27 +220,29 @@ impl<'a> EditorRows<'a> {
                 paint: previous.paint.clone(),
             };
         }
-        let paint = input.paint(visual, geometry);
+        let paint = input.paint(visual, geometry, self.gutter);
         CachedRow {
-            input: Rc::new(input),
+            input: Rc::new((*input).clone()),
             layout: visual.line.clone(),
             segment: visual.index.segment,
             paint: Rc::new(paint),
         }
     }
 
-    fn input(&self, visual: &VisibleRow, geometry: Geometry) -> RowInput {
+    /// Fills `input` for a row. Vectors are cleared and refilled, keeping their capacity.
+    fn fill(&self, visual: &VisibleRow, geometry: Geometry, input: &mut RowInput) {
         let line = visual.index.line;
-        let numbered = visual.index.segment == 0 && geometry.number_width != 0;
-        let number = numbered.then(|| match self.numbers {
+        let first_segment = visual.index.segment == 0;
+        let numbered = first_segment && geometry.number_width != 0;
+        input.number = numbered.then(|| match self.numbers {
             LineNumbers::Relative => line.abs_diff(self.current_line),
             _ => line + 1,
         });
-        let first_segment = visual.index.segment == 0;
-        let diagnostic = (geometry.diagnostic_gutter && first_segment)
+        input.diagnostic = (geometry.diagnostic_gutter && first_segment)
             .then(|| self.diagnostic_mark(line))
             .flatten();
-        let change = (geometry.diff_gutter && first_segment)
+        input.change = geometry
+            .diff_gutter
             .then(|| self.diff_mark(line, visual.change))
             .flatten();
         let glyphs = geometry.glyphs(visual);
@@ -216,82 +263,76 @@ impl<'a> EditorRows<'a> {
             range.start.max(start).saturating_sub(visual.start)
                 ..range.end.min(end).saturating_sub(visual.start)
         };
-        let selections = if start < end {
-            self.ranges[self.ranges.partition_point(|range| range.end <= start)..]
+        input.selections.clear();
+        if start < end {
+            input.selections.extend(
+                self.ranges[self.ranges.partition_point(|range| range.end <= start)..]
+                    .iter()
+                    .take_while(|range| range.start < end)
+                    .map(clip),
+            );
+        }
+        input.cursors.clear();
+        input.cursors.extend(
+            self.secondary[self.secondary.partition_point(|&head| head < start)..]
                 .iter()
-                .take_while(|range| range.start < end)
-                .map(clip)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let cursors = self.secondary[self.secondary.partition_point(|&head| head < start)..]
-            .iter()
-            .take_while(|&&head| head < end)
-            .map(|&head| head.saturating_sub(visual.start))
-            .collect();
-        let syntax = if start < end {
-            self.highlights[self
-                .highlights
-                .partition_point(|highlight| highlight.range.end <= start)..]
-                .iter()
-                .take_while(|highlight| highlight.range.start < end)
-                .map(|highlight| (clip(&highlight.range), highlight.style))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let matches = self
-            .search
-            .filter(|_| start < end)
-            .map_or_else(Vec::new, |search| {
+                .take_while(|&&head| head < end)
+                .map(|&head| head.saturating_sub(visual.start)),
+        );
+        input.syntax.clear();
+        if start < end {
+            input.syntax.extend(
+                self.highlights[self
+                    .highlights
+                    .partition_point(|highlight| highlight.range.end <= start)..]
+                    .iter()
+                    .take_while(|highlight| highlight.range.start < end)
+                    .map(|highlight| (clip(&highlight.range), highlight.style)),
+            );
+        }
+        input.matches.clear();
+        if let Some(search) = self.search.filter(|_| start < end) {
+            input.matches.extend(
                 search
                     .matches_in(start, end)
-                    .map(|(range, style)| (clip(&range), style))
-                    .collect()
-            });
-        let diagnostic_ranges = match self.diagnostics {
-            Some(items) if start < end => {
-                let mut ranges: Vec<_> = items
-                    .overlapping(start..end)
-                    .filter(|item| item.range.start < item.range.end)
-                    .filter_map(|item| {
-                        let underline = self.diagnostic_underline(item.severity)?;
-                        Some((item.severity, clip(&item.range), underline))
-                    })
-                    .collect();
-                // Where diagnostics overlap, the most severe underline is the one drawn.
-                ranges.sort_by_key(|(severity, _, _)| *severity);
+                    .map(|(range, style)| (clip(&range), style)),
+            );
+        }
+        input.diagnostic_ranges.clear();
+        if let Some(items) = self.diagnostics
+            && start < end
+        {
+            let mut ranges: Vec<_> = items
+                .overlapping(start..end)
+                .filter(|item| item.range.start < item.range.end)
+                .filter_map(|item| {
+                    let underline = self.diagnostic_underline(item.severity)?;
+                    Some((item.severity, clip(&item.range), underline))
+                })
+                .collect();
+            // Where diagnostics overlap, the most severe underline is the one drawn.
+            ranges.sort_by_key(|(severity, _, _)| *severity);
+            input.diagnostic_ranges.extend(
                 ranges
                     .into_iter()
-                    .map(|(_, range, underline)| (range, underline))
-                    .collect()
-            }
-            _ => Vec::new(),
-        };
-        let brackets = self
-            .brackets
-            .iter()
-            .filter(|range| range.start < end && start < range.end)
-            .map(clip)
-            .collect();
-        RowInput {
-            number,
-            diagnostic,
-            change,
-            selections,
-            cursors,
-            syntax,
-            diagnostic_ranges,
-            matches,
-            brackets,
-            bracket_style: self.bracket_style,
-            whitespace_style: self.whitespace_style,
-            marked_style: self.marked_style,
+                    .map(|(_, range, underline)| (range, underline)),
+            );
         }
+        input.brackets.clear();
+        input.brackets.extend(
+            self.brackets
+                .iter()
+                .filter(|range| range.start < end && start < range.end)
+                .map(clip),
+        );
+        input.bracket_style = self.bracket_style;
+        input.whitespace_style = self.whitespace_style;
+        input.marked_style = self.marked_style;
+        input.match_style = self.match_style;
+        input.current_style = self.current_style;
     }
 
-    fn diagnostic_mark(&self, line: usize) -> Option<(String, Style)> {
+    fn diagnostic_mark(&self, line: usize) -> Option<(Mark, Style)> {
         let text = self.buffer.text();
         let start = text.line_to_char(line);
         let end = if line + 1 < text.len_lines() {
@@ -306,27 +347,18 @@ impl<'a> EditorRows<'a> {
             .iter()
             .map(|item| item.severity)
             .min()?;
-        let (glyph, scope) = match diagnostic {
-            Severity::Error => (&self.gutter.error, "diagnostic.error"),
-            Severity::Warning => (&self.gutter.warning, "diagnostic.warning"),
-            Severity::Info => (&self.gutter.info, "diagnostic.info"),
-            Severity::Hint => (&self.gutter.hint, "diagnostic.hint"),
-        };
-        Some(self.themed_mark(glyph, scope))
+        Some((
+            Mark::Diagnostic(diagnostic),
+            self.themed_mark(diagnostic_scope(diagnostic)),
+        ))
     }
 
     /// The underline a diagnostic of this severity draws under its text, from the theme.
     fn diagnostic_underline(&self, severity: Severity) -> Option<Underline> {
-        let scope = match severity {
-            Severity::Error => "diagnostic.error",
-            Severity::Warning => "diagnostic.warning",
-            Severity::Info => "diagnostic.info",
-            Severity::Hint => "diagnostic.hint",
-        };
-        self.theme.style(scope)?.underline()
+        self.theme.style(diagnostic_scope(severity))?.underline()
     }
 
-    fn diff_mark(&self, line: usize, diff: Option<LineChange>) -> Option<(String, Style)> {
+    fn diff_mark(&self, line: usize, diff: Option<LineChange>) -> Option<(Mark, Style)> {
         let diff = if self.aligned {
             diff
         } else {
@@ -334,28 +366,25 @@ impl<'a> EditorRows<'a> {
                 .or(self.saved_diff)
                 .and_then(|diff| diff.change_at(line))
         };
-        let (glyph, scope) = match diff? {
-            LineChange::Added => (&self.gutter.added, "diff.plus"),
-            LineChange::Modified => (&self.gutter.modified, "diff.delta"),
-            LineChange::Deleted => (&self.gutter.deleted, "diff.minus"),
+        let (change, scope) = match diff? {
+            LineChange::Added => (LineChange::Added, "diff.plus"),
+            LineChange::Modified => (LineChange::Modified, "diff.delta"),
+            LineChange::Deleted => (LineChange::Deleted, "diff.minus"),
         };
-        Some(self.themed_mark(glyph, scope))
+        Some((Mark::Change(change), self.themed_mark(scope)))
     }
 
-    fn themed_mark(&self, glyph: &str, scope: &str) -> (String, Style) {
-        (
-            glyph.to_owned(),
-            // A gutter marker takes the color only, not the underline of the same scope.
-            self.theme
-                .style(scope)
-                .map(TextStyle::without_underline)
-                .map_or(Style::Plain, Style::Themed),
-        )
+    fn themed_mark(&self, scope: &str) -> Style {
+        // A gutter marker takes the color only, not the underline of the same scope.
+        self.theme
+            .style(scope)
+            .map(TextStyle::without_underline)
+            .map_or(Style::Plain, Style::Themed)
     }
 }
 
 impl RowInput {
-    fn paint(&self, visual: &VisibleRow, geometry: Geometry) -> Row {
+    fn paint(&self, visual: &VisibleRow, geometry: Geometry, gutter: &GutterOptions) -> Row {
         let mut row = Row::default();
         let line = &visual.line;
         let segment = visual.index.segment;
@@ -363,8 +392,8 @@ impl RowInput {
             let (glyph, style) = self
                 .diagnostic
                 .as_ref()
-                .map_or((" ", Style::Plain), |(glyph, style)| {
-                    (glyph.as_str(), *style)
+                .map_or((" ", Style::Plain), |(mark, style)| {
+                    (mark.glyph(gutter), *style)
                 });
             row.push(glyph, 1, style);
         }
@@ -381,8 +410,8 @@ impl RowInput {
             let (glyph, style) = self
                 .change
                 .as_ref()
-                .map_or((" ", Style::Plain), |(glyph, style)| {
-                    (glyph.as_str(), *style)
+                .map_or((" ", Style::Plain), |(mark, style)| {
+                    (mark.glyph(gutter), *style)
                 });
             row.push(glyph, 1, style);
         }
@@ -410,12 +439,7 @@ impl RowInput {
             if (text == " " || text == "\t") && self.in_selection(start, end) {
                 self.paint_whitespace(&mut row, text, width, style);
             } else {
-                row.glyph(
-                    text,
-                    width,
-                    style,
-                    glyph.clipped || width != glyph.width,
-                );
+                row.glyph(text, width, style, glyph.clipped || width != glyph.width);
             }
             painted += width;
         }
@@ -473,9 +497,9 @@ impl RowInput {
         }
         let mark = if text == "\t" { "→" } else { "·" };
         let style = match base {
-            Style::Themed(text_style) => self
-                .whitespace_style
-                .map_or(base, |whitespace| Style::Themed(text_style.overlay(whitespace))),
+            Style::Themed(text_style) => self.whitespace_style.map_or(base, |whitespace| {
+                Style::Themed(text_style.overlay(whitespace))
+            }),
             Style::Plain => self.whitespace_style.map_or(Style::Dim, Style::Themed),
             other => other,
         };
@@ -492,12 +516,16 @@ impl RowInput {
             .map(|(_, style)| *style)
             .max();
         match search {
-            Some(MatchStyle::Current) => Some(Style::SearchCurrent),
-            Some(MatchStyle::Preview) => Some(Style::SearchMatch),
-            Some(MatchStyle::Marked) => Some(
-                self.marked_style
-                    .map_or(Style::SearchMatch, Style::Themed),
+            Some(MatchStyle::Current) => Some(
+                self.current_style
+                    .map_or(Style::SearchCurrent, Style::Themed),
             ),
+            Some(MatchStyle::Preview) => {
+                Some(self.match_style.map_or(Style::SearchMatch, Style::Themed))
+            }
+            Some(MatchStyle::Marked) => {
+                Some(self.marked_style.map_or(Style::SearchMatch, Style::Themed))
+            }
             None => {
                 let selection = self
                     .selections
@@ -517,35 +545,33 @@ impl RowInput {
                 .map_or(Style::Plain, |(_, style)| Style::Themed(*style))
         });
         // The bracket style goes on top of the text style. Selections and search keep theirs.
-        let style = match (style, self.bracket_style) {
-            (Style::Plain, Some(bracket))
-                if self.brackets.iter().any(|range| range.start < end && start < range.end) =>
-            {
-                Style::Themed(bracket)
-            }
-            (Style::Themed(base), Some(bracket))
-                if self.brackets.iter().any(|range| range.start < end && start < range.end) =>
-            {
-                Style::Themed(base.overlay(bracket))
-            }
-            (style, _) => style,
+        let style = match self.bracket_style.filter(|_| {
+            self.brackets
+                .iter()
+                .any(|range| range.start < end && start < range.end)
+        }) {
+            Some(bracket) => match style {
+                Style::Plain => Style::Themed(bracket),
+                Style::Themed(base) => Style::Themed(base.overlay(bracket)),
+                other => other,
+            },
+            None => style,
         };
         let underline = self
             .diagnostic_ranges
             .iter()
             .find(|(range, _)| range.start < end && start < range.end)
             .map(|(_, underline)| *underline);
-        match (underline, style) {
-            (Some(underline), Style::Themed(style)) => {
-                Style::Themed(style.underlined_by(underline))
-            }
-            (Some(underline), Style::Plain) => {
-                Style::Themed(TextStyle::default().underlined_by(underline))
-            }
-            (Some(underline), Style::Reverse) => {
-                Style::Themed(TextStyle::reversed().underlined_by(underline))
-            }
-            (_, style) => style,
-        }
+        let Some(underline) = underline else {
+            return style;
+        };
+        // An underline goes under a plain, themed, or reversed cell. Other styles keep theirs.
+        let base = match style {
+            Style::Plain => TextStyle::default(),
+            Style::Themed(base) => base,
+            Style::Reverse => TextStyle::reversed(),
+            other => return other,
+        };
+        Style::Themed(base.underlined_by(underline))
     }
 }

@@ -40,10 +40,7 @@ pub(super) fn corner_overlay(
     if width == 0 {
         return None;
     }
-    let body = app
-        .theme()
-        .style("ui.notification")
-        .map_or(Style::Reverse, Style::Themed);
+    let body = app.theme().style_or("ui.notification", Style::Reverse);
     let mut rows = Vec::new();
     for (level, lines) in groups.iter().rev() {
         let scope = match level {
@@ -52,10 +49,7 @@ pub(super) fn corner_overlay(
             NoticeLevel::Warning => "notification.warning",
             NoticeLevel::Job => "notification.job",
         };
-        let bullet = app
-            .theme()
-            .style(scope)
-            .map_or(Style::Reverse, Style::Themed);
+        let bullet = app.theme().style_or(scope, Style::Reverse);
         for (index, line) in lines.iter().enumerate() {
             let mut paint = Row::default();
             paint.spaces(width - notice_width, Style::Plain);
@@ -70,10 +64,7 @@ pub(super) fn corner_overlay(
         }
     }
     if let Some((lines, diagnostic_width)) = diagnostic {
-        let style = app
-            .theme()
-            .style("ui.diagnostic")
-            .map_or(Style::Reverse, Style::Themed);
+        let style = app.theme().style_or("ui.diagnostic", Style::Reverse);
         for line in lines {
             let mut paint = Row::default();
             paint.spaces(width - diagnostic_width, Style::Plain);
@@ -124,7 +115,12 @@ fn notice_groups(editor: Rect, app: &App, height: usize) -> Vec<(NoticeLevel, Ve
 
 /// The first diagnostic of the cursor's line, wrapped to the configured width within `room`
 /// rows. Returns the lines and their width.
-fn diagnostic_lines(editor: Rect, app: &App, pane: usize, room: usize) -> Option<(Vec<String>, usize)> {
+fn diagnostic_lines(
+    editor: Rect,
+    app: &App,
+    pane: usize,
+    room: usize,
+) -> Option<(Vec<String>, usize)> {
     let diagnostics = app.pane_diagnostics(pane)?;
     let buffer = app.pane_buffer(pane);
     let text = buffer.text();

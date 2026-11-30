@@ -43,23 +43,35 @@ struct Preview {
 }
 
 impl App {
-    pub fn completing(&self) -> bool {
-        matches!(
-            self.popup,
+    /// The open completion list, if one is open.
+    fn completion(&self) -> Option<&Completion> {
+        match &self.popup {
             Some(Popup::List(List {
-                body: Body::Completion(_),
+                body: Body::Completion(completion),
                 ..
-            }))
-        )
+            })) => Some(completion),
+            _ => None,
+        }
+    }
+
+    fn completion_mut(&mut self) -> Option<&mut Completion> {
+        match &mut self.popup {
+            Some(Popup::List(List {
+                body: Body::Completion(completion),
+                ..
+            })) => Some(completion),
+            _ => None,
+        }
+    }
+
+    pub fn completing(&self) -> bool {
+        self.completion().is_some()
     }
 
     /// Whether the open completion list has a candidate selected and previewed in the buffer.
     pub(super) fn candidate_previewed(&self) -> bool {
-        matches!(
-            &self.popup,
-            Some(Popup::List(List { body: Body::Completion(completion), .. }))
-                if completion.preview.is_some()
-        )
+        self.completion()
+            .is_some_and(|completion| completion.preview.is_some())
     }
 
     pub(super) fn show_completion(&mut self, typed: Option<char>) {
@@ -114,11 +126,7 @@ impl App {
         items: Vec<CompletionItem>,
     ) {
         let buffer = self.buffer();
-        let Some(Popup::List(List {
-            body: Body::Completion(list),
-            ..
-        })) = self.popup.as_ref()
-        else {
+        let Some(list) = self.completion() else {
             return;
         };
         if !list.pending
@@ -135,11 +143,7 @@ impl App {
             .filter_map(|item| server_candidate(text, positions, list.offset, &range, item))
             .take(100)
             .collect();
-        let Some(Popup::List(List {
-            body: Body::Completion(list),
-            ..
-        })) = self.popup.as_mut()
-        else {
+        let Some(list) = self.completion_mut() else {
             return;
         };
         list.pending = false;
@@ -267,7 +271,12 @@ impl App {
     /// Makes candidate `index` the buffer text. A preview is put back first, so the result
     /// is one edit on the original text. That edit is one undo step. `additional` also
     /// applies the candidate's additional edits.
-    fn accept_candidate(&mut self, completion: &mut Completion, index: usize, additional: bool) {
+    pub(super) fn accept_candidate(
+        &mut self,
+        completion: &mut Completion,
+        index: usize,
+        additional: bool,
+    ) {
         if completion.version != self.buffer().version() {
             return;
         }
@@ -303,8 +312,9 @@ impl App {
     }
 
     pub(super) fn finish_completion(&mut self, accept_unselected: bool) -> bool {
-        if matches!(&self.popup, Some(Popup::List(List { body: Body::Completion(list), .. }))
-            if !list.candidates.is_empty() && (list.armed || accept_unselected))
+        if self
+            .completion()
+            .is_some_and(|list| !list.candidates.is_empty() && (list.armed || accept_unselected))
         {
             self.popup_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
             return true;
@@ -339,11 +349,7 @@ impl App {
     /// Stops waiting for a server response that will never arrive. Word candidates
     /// stay visible; the popup closes when there is nothing left to show.
     pub(super) fn abandon_pending_completion(&mut self) {
-        let Some(Popup::List(List {
-            body: Body::Completion(list),
-            ..
-        })) = self.popup.as_mut()
-        else {
+        let Some(list) = self.completion_mut() else {
             return;
         };
         if !list.pending {
@@ -353,11 +359,6 @@ impl App {
         if list.candidates.is_empty() {
             self.popup = None;
         }
-    }
-
-    /// Enter on a candidate. Applies it with its additional edits.
-    pub(super) fn apply_completion(&mut self, list: &mut Completion, selected: usize) {
-        self.accept_candidate(list, selected, true);
     }
 }
 

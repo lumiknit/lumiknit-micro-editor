@@ -46,7 +46,9 @@ impl NoticeLevel {
 
 impl Notice {
     fn expires_at(&self) -> Option<Instant> {
-        self.level.lifetime().map(|lifetime| self.shown_at + lifetime)
+        self.level
+            .lifetime()
+            .map(|lifetime| self.shown_at + lifetime)
     }
 }
 
@@ -123,24 +125,26 @@ impl App {
 
     /// Removes every notice except running jobs.
     pub(super) fn clear_notices(&mut self) {
-        self.notices.retain(|notice| notice.level == NoticeLevel::Job);
+        self.notices
+            .retain(|notice| notice.level == NoticeLevel::Job);
+    }
+
+    /// Removes the notices that `keep` rejects. Returns whether any were removed.
+    fn retain_notices(&mut self, keep: impl FnMut(&Notice) -> bool) -> bool {
+        let before = self.notices.len();
+        self.notices.retain(keep);
+        self.notices.len() != before
     }
 
     /// Clears warnings after an edit or a cursor move. Returns whether any were removed.
     pub(super) fn clear_warnings(&mut self) -> bool {
-        let before = self.notices.len();
-        self.notices
-            .retain(|notice| notice.level != NoticeLevel::Warning);
-        self.notices.len() != before
+        self.retain_notices(|notice| notice.level != NoticeLevel::Warning)
     }
 
     /// Removes timed notices whose time has run out. Returns whether any were removed.
     pub fn expire_notices(&mut self) -> bool {
         let now = Instant::now();
-        let before = self.notices.len();
-        self.notices
-            .retain(|notice| notice.expires_at().is_none_or(|time| time > now));
-        self.notices.len() != before
+        self.retain_notices(|notice| notice.expires_at().is_none_or(|time| time > now))
     }
 
     /// The next time a timed notice expires, or `None` when no timed notice exists.

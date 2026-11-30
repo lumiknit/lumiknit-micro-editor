@@ -75,6 +75,9 @@ enabled = true
 max_height = 6 # Maximum candidate rows.
 border = true
 
+[finder]
+preview_wrap = false # Wrap long preview lines. false: cut them at the preview pane's edge.
+
 [git]
 enabled = true
 gutter_base = "head" # head | index (staged content)

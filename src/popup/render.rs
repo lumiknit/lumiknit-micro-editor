@@ -3,7 +3,10 @@
 //! where the box goes: centered, in the top-right corner, beside the cursor, or as the
 //! finder that fills the screen.
 
-use super::{Anchor, Confirm, Doc, Keys, LineInput, Row as ListRow, TAB_WIDTH, input::View};
+use super::{
+    Anchor, Confirm, Doc, Keys, LineInput, Row as ListRow, TAB_WIDTH, input::View,
+    list::PreviewText,
+};
 use crate::{
     app::{Completion, files::FileKind},
     search::Search,
@@ -60,9 +63,7 @@ impl OverlayRow {
 /// The style of hint and usage text in a popup, such as the footer and key hints. Only
 /// titles are bold, so hints are dim unless the theme says otherwise.
 fn hint_style(theme: &Theme) -> Style {
-    theme
-        .style("ui.popup.hint")
-        .map_or(Style::Dim, Style::Themed)
+    theme.style_or("ui.popup.hint", Style::Dim)
 }
 
 /// A top or bottom edge of a box: `left`, a rule filling `width` cells, then `right`.
@@ -101,10 +102,12 @@ pub struct InputLine {
     width: usize,
 }
 
-/// The preview pane beside a list: its width, and one text line per row.
+/// The preview pane beside a list: its width, and one text line per row. `highlight` is the
+/// row of the target line, drawn like a selected row.
 pub struct Preview {
     pub width: usize,
     pub lines: Vec<String>,
+    pub highlight: Option<usize>,
 }
 
 /// Where and how to draw one popup.
@@ -152,7 +155,7 @@ pub fn frame(spec: Frame) -> Overlay {
         let mut row = Row::default();
         let title_text = format!(" {title} ");
         let title_width = title_text.width().min(inner_width.saturating_sub(2));
-        let title_style = theme.style("ui.popup.title").map_or(Style::Plain, Style::Themed);
+        let title_style = theme.style_or("ui.popup.title", Style::Plain);
         row.push("┌─", 2, Style::Plain);
         row.fill(&title_text, title_width, title_style);
         let rest = inner_width.saturating_sub(1 + title_width);
@@ -161,7 +164,7 @@ pub fn frame(spec: Frame) -> Overlay {
         overlay.push(OverlayRow::text(row));
     }
     let mut cursor = None;
-    let preview_lines = preview.as_ref().map(|pane| &pane.lines);
+    let preview_pane = preview.as_ref();
     for (index, line) in lines.into_iter().enumerate() {
         let mut row = Row::default();
         if framed {
@@ -171,9 +174,7 @@ pub fn frame(spec: Frame) -> Overlay {
         let style = if line.selected {
             Style::Reverse
         } else if let Some(kind) = line.kind {
-            theme
-                .style(kind.scope())
-                .map_or(Style::Plain, Style::Themed)
+            theme.style_or(kind.scope(), Style::Plain)
         } else if line.hint {
             hint_style(theme)
         } else {
@@ -192,12 +193,17 @@ pub fn frame(spec: Frame) -> Overlay {
                 None
             }
         };
-        if let Some(lines) = preview_lines {
+        if let Some(pane) = preview_pane {
             row.push("│ ", 2, Style::Dim);
+            let style = if pane.highlight == Some(index) {
+                Style::Reverse
+            } else {
+                Style::Plain
+            };
             row.fill(
-                lines.get(index).map_or("", String::as_str),
+                pane.lines.get(index).map_or("", String::as_str),
                 preview_width.saturating_sub(2),
-                Style::Plain,
+                style,
             );
         }
         if framed {
@@ -278,7 +284,8 @@ fn geometry(editor: Rect, corner: Option<usize>, finder: bool) -> Geometry {
     let framed = width >= 6 && screen_rows >= 5;
     let border = usize::from(framed);
     let inner_width = width.saturating_sub(2 * border);
-    let preview_width = if finder && inner_width >= 76 {
+    // Split only on wide screens, so narrow ones keep room for long paths.
+    let preview_width = if finder && screen_width >= 100 {
         inner_width / 2
     } else {
         0
@@ -313,6 +320,12 @@ fn geometry(editor: Rect, corner: Option<usize>, finder: bool) -> Geometry {
     }
 }
 
+/// A preview's text, and the 1-based line to center and highlight, when the row has one.
+pub struct PreviewView {
+    pub text: Rc<PreviewText>,
+    pub target: Option<usize>,
+}
+
 /// The list popup as the app describes it. The app computes the parts that depend on its
 /// state, such as the finder's messages and preview text.
 pub struct ListView<'a> {
@@ -327,8 +340,10 @@ pub struct ListView<'a> {
     pub empty: Option<String>,
     /// Text on the bottom border, such as the hidden-files toggle of a finder.
     pub footer: Option<String>,
-    /// Text of the selected row's preview, shown beside the list in a wide finder.
-    pub preview: Option<Rc<str>>,
+    /// The selected row's preview, shown beside the list in a wide finder.
+    pub preview: Option<PreviewView>,
+    /// Whether preview lines wrap. Otherwise they are cut at the pane's edge.
+    pub preview_wrap: bool,
     pub finder: bool,
     /// Wide layout: most of the editor, with a preview pane when there is preview text.
     pub wide: bool,
@@ -344,32 +359,39 @@ pub fn list_overlay(editor: Rect, theme: &Theme, view: &ListView) -> Option<Over
     let geo = geometry(editor, view.corner, view.wide);
     let border = usize::from(geo.framed);
     let mut lines: Vec<Line> = Vec::new();
-    if !geo.framed && geo.space > 1 {
-        lines.push(Line {
-            text: view.title.clone(),
-            ..Line::default()
-        });
-    }
-    lines.push(input_line(view.input, " ", view.count.as_deref(), geo.list_width));
+    push_title(&mut lines, &geo, &view.title);
+    lines.push(input_line(
+        view.input,
+        " ",
+        view.count.as_deref(),
+        geo.list_width,
+    ));
     if view.finder && geo.framed && geo.space > 2 {
         lines.push(Line {
             text: "─".repeat(geo.list_width),
             ..Line::default()
         });
     }
-    let count = geo
-        .space
-        .saturating_sub(lines.len())
-        .min(if view.finder { usize::MAX } else { 10 });
-    let preview_lines = match (&view.preview, geo.preview_width) {
-        (Some(text), width) if width != 0 => {
-            wrapped_lines(text, width.saturating_sub(3), geo.space)
+    let count =
+        geo.space
+            .saturating_sub(lines.len())
+            .min(if view.finder { usize::MAX } else { 10 });
+    let preview = (geo.preview_width != 0).then(|| {
+        let (lines, highlight) = match &view.preview {
+            Some(pane) => preview_rows(
+                &pane.text,
+                pane.target,
+                geo.preview_width.saturating_sub(3),
+                geo.space,
+                view.preview_wrap,
+            ),
+            None => (Vec::new(), None),
+        };
+        Preview {
+            width: geo.preview_width,
+            lines,
+            highlight,
         }
-        _ => Vec::new(),
-    };
-    let preview = (geo.preview_width != 0).then(|| Preview {
-        width: geo.preview_width,
-        lines: preview_lines,
     });
     let total = view.rows.len();
     let first = list_window(view.selected, total, count);
@@ -414,6 +436,16 @@ pub fn list_overlay(editor: Rect, theme: &Theme, view: &ListView) -> Option<Over
         footer: view.footer.as_deref(),
         theme,
     }))
+}
+
+/// Without a border, a box shows its title as the first row, when there is room for it.
+fn push_title(lines: &mut Vec<Line>, geo: &Geometry, title: &str) {
+    if !geo.framed && geo.space > 1 {
+        lines.push(Line {
+            text: title.to_owned(),
+            ..Line::default()
+        });
+    }
 }
 
 /// The query row of a list or prompt. `right` is drawn at the end of the row, such as the
@@ -525,12 +557,7 @@ pub fn keys_overlay(editor: Rect, theme: &Theme, keys: &Keys) -> Option<Overlay>
         + 2;
     let geo = geometry(editor, Some(corner), false);
     let mut lines = Vec::new();
-    if !geo.framed && geo.space > 1 {
-        lines.push(Line {
-            text: keys.title.clone(),
-            ..Line::default()
-        });
-    }
+    push_title(&mut lines, &geo, &keys.title);
     lines.extend(keys.hints.iter().map(|hint| Line {
         text: format!(" {hint}"),
         hint: true,
@@ -567,18 +594,18 @@ pub fn confirm_overlay(editor: Rect, theme: &Theme, confirm: &Confirm) -> Option
 }
 
 /// A one-line prompt: the typed text on a row, with the cursor and selection.
-pub fn prompt_overlay(editor: Rect, theme: &Theme, title: &str, input: &LineInput) -> Option<Overlay> {
+pub fn prompt_overlay(
+    editor: Rect,
+    theme: &Theme,
+    title: &str,
+    input: &LineInput,
+) -> Option<Overlay> {
     if editor.height == 0 {
         return None;
     }
     let geo = geometry(editor, None, false);
     let mut lines = Vec::new();
-    if !geo.framed && geo.space > 1 {
-        lines.push(Line {
-            text: title.to_owned(),
-            ..Line::default()
-        });
-    }
+    push_title(&mut lines, &geo, title);
     lines.push(input_line(input, "> ", None, geo.inner_width));
     Some(simple_box(editor, theme, &geo, geo.y, title, lines, None))
 }
@@ -602,7 +629,10 @@ pub fn search_overlay(editor: Rect, theme: &Theme, search: &Search) -> Option<Ov
     let right = (status.width() + 9 <= geo.inner_width).then_some(status.as_str());
     let line = input_line(&search.input, "", right, geo.inner_width);
     let footer = search.error.clone().unwrap_or_else(|| {
-        format!("↵ Next  ⇧↵ Previous  ↑↓ Move  {} Mark  ⌥↵ All  Esc Done", search.mark_key)
+        format!(
+            "↵ Next  ⇧↵ Previous  ↑↓ Move  {} Mark  ⌥↵ All  Esc Done",
+            search.mark_key
+        )
     });
     Some(simple_box(
         editor,
@@ -631,12 +661,7 @@ pub fn doc_overlay(
             }
             let geo = geometry(editor, Some(28), false);
             let mut lines = Vec::new();
-            if !geo.framed && geo.space > 1 {
-                lines.push(Line {
-                    text: doc.title.to_owned(),
-                    ..Line::default()
-                });
-            }
+            push_title(&mut lines, &geo, doc.title);
             lines.push(Line {
                 text: format!(" {text}"),
                 ..Line::default()
@@ -648,10 +673,46 @@ pub fn doc_overlay(
     }
 }
 
-/// Hover card under the cursor, or over it when the space above is larger.
-fn card_overlay(editor: Rect, cursor: (u16, u16), theme: &Theme, text: &str) -> Option<Overlay> {
+/// Rows above and below the cursor's row, inside the editor.
+fn rows_around(editor: Rect, cursor: (u16, u16)) -> (usize, usize) {
     let above = usize::from(cursor.1.saturating_sub(editor.y));
     let below = usize::from(editor.height).saturating_sub(above + 1);
+    (above, below)
+}
+
+/// A `width` by `height` box beside the cursor: under it, or over it when `above`. The box
+/// moves left when it would pass the right edge of the editor.
+fn beside_cursor(
+    editor: Rect,
+    cursor: (u16, u16),
+    width: usize,
+    height: usize,
+    above: bool,
+) -> Rect {
+    Rect {
+        x: cursor
+            .0
+            .min((editor.x + editor.width).saturating_sub(width as u16)),
+        y: if above {
+            cursor.1.saturating_sub(height as u16)
+        } else {
+            cursor.1 + 1
+        },
+        width: width as u16,
+        height: height as u16,
+    }
+}
+
+/// Puts a top and a bottom edge of `width` cells around `rows`.
+fn with_edges(mut rows: Vec<OverlayRow>, width: usize, style: Style) -> Vec<OverlayRow> {
+    rows.insert(0, edge_row('┌', '┐', width, style));
+    rows.push(edge_row('└', '┘', width, style));
+    rows
+}
+
+/// Hover card under the cursor, or over it when the space above is larger.
+fn card_overlay(editor: Rect, cursor: (u16, u16), theme: &Theme, text: &str) -> Option<Overlay> {
+    let (above, below) = rows_around(editor, cursor);
     let width = usize::from(editor.width).min(64);
     let limit = above.max(below).saturating_sub(2);
     if width < 8 || limit == 0 {
@@ -663,33 +724,21 @@ fn card_overlay(editor: Rect, cursor: (u16, u16), theme: &Theme, text: &str) -> 
     }
     let height = lines.len() + 2;
     let place_above = below < height && above > below;
-    let body_style = theme.style("ui.completion").map_or(Style::Plain, Style::Themed);
-    let border_style = theme
-        .style("ui.completion.border")
-        .map_or(Style::Plain, Style::Themed);
-    let mut rows = vec![edge_row('┌', '┐', width, border_style)];
-    for line in &lines {
-        let mut paint = Row::default();
-        paint.push("│", 1, border_style);
-        paint.fill(&format!(" {line}"), width - 2, body_style);
-        paint.push("│", 1, border_style);
-        rows.push(OverlayRow::text(paint));
-    }
-    rows.push(edge_row('└', '┘', width, border_style));
+    let body_style = theme.style_or("ui.completion", Style::Plain);
+    let border_style = theme.style_or("ui.completion.border", Style::Plain);
+    let rows = lines
+        .iter()
+        .map(|line| {
+            let mut paint = Row::default();
+            paint.push("│", 1, border_style);
+            paint.fill(&format!(" {line}"), width - 2, body_style);
+            paint.push("│", 1, border_style);
+            OverlayRow::text(paint)
+        })
+        .collect();
     Some(Overlay::plain(
-        Rect {
-            x: cursor
-                .0
-                .min((editor.x + editor.width).saturating_sub(width as u16)),
-            y: if place_above {
-                cursor.1.saturating_sub(height as u16)
-            } else {
-                cursor.1 + 1
-            },
-            width: width as u16,
-            height: height as u16,
-        },
-        rows,
+        beside_cursor(editor, cursor, width, height, place_above),
+        with_edges(rows, width, border_style),
     ))
 }
 
@@ -704,8 +753,7 @@ pub fn completion_overlay(
     max_height: usize,
     border_enabled: bool,
 ) -> Option<Overlay> {
-    let above = usize::from(cursor.1.saturating_sub(editor.y));
-    let below = usize::from(editor.height).saturating_sub(above + 1);
+    let (above, below) = rows_around(editor, cursor);
     let desired = list.candidates.len().min(max_height);
     let border = usize::from(border_enabled && editor.width >= 6 && above.max(below) >= 3);
     let place_above = desired + 2 * border > below && above > below;
@@ -742,13 +790,12 @@ pub fn completion_overlay(
         .unwrap_or_default();
     let height = count.max(doc_lines.len());
     let doc_width = if doc_lines.is_empty() { 0 } else { doc_width };
-    let themed = |scope| theme.style(scope).map_or(Style::Plain, Style::Themed);
-    let body_style = themed("ui.completion");
-    let selected_style = themed("ui.completion.selected");
-    let border_style = themed("ui.completion.border");
-    let doc_style = themed("ui.completion.documentation");
+    let body_style = theme.style_or("ui.completion", Style::Plain);
+    let selected_style = theme.style_or("ui.completion.selected", Style::Plain);
+    let border_style = theme.style_or("ui.completion.border", Style::Plain);
+    let doc_style = theme.style_or("ui.completion.documentation", Style::Plain);
     let width_with_docs = width + doc_width;
-    let mut rows = list
+    let rows = list
         .candidates
         .iter()
         .enumerate()
@@ -796,23 +843,19 @@ pub fn completion_overlay(
             }
         })
         .collect::<Vec<_>>();
-    if border != 0 {
-        rows.insert(0, edge_row('┌', '┐', width_with_docs, border_style));
-        rows.push(edge_row('└', '┘', width_with_docs, border_style));
-    }
+    let rows = if border != 0 {
+        with_edges(rows, width_with_docs, border_style)
+    } else {
+        rows
+    };
     Some(Overlay {
-        rect: Rect {
-            x: cursor.0.min(
-                (editor.x + editor.width).saturating_sub(width_with_docs as u16),
-            ),
-            y: if place_above {
-                cursor.1.saturating_sub((height + 2 * border) as u16)
-            } else {
-                cursor.1 + 1
-            },
-            width: width_with_docs as u16,
-            height: (height + 2 * border) as u16,
-        },
+        rect: beside_cursor(
+            editor,
+            cursor,
+            width_with_docs,
+            height + 2 * border,
+            place_above,
+        ),
         rows,
         cursor: Some(cursor),
         scroll: (doc_width == 0)
@@ -851,15 +894,84 @@ fn list_scroll(
     })
 }
 
+/// The rows of a preview pane `height` rows tall and `width` cells wide. Source lines are cut
+/// at the edge, or wrapped when `wrap` is set. With a `target` line, the window is centered on
+/// the target's first row, clamped to the start and end of the text, and that row is returned
+/// as the highlight. Without one, or when the target is not in the text, the window starts at
+/// the top of the text.
+pub fn preview_rows(
+    text: &PreviewText,
+    target: Option<usize>,
+    width: usize,
+    height: usize,
+    wrap: bool,
+) -> (Vec<String>, Option<usize>) {
+    if width == 0 || height == 0 {
+        return (Vec::new(), None);
+    }
+    let target_index = target
+        .and_then(|line| line.checked_sub(text.first_line))
+        .filter(|index| *index < text.lines);
+    let mut rows: Vec<String> = Vec::new();
+    let mut target_row = None;
+    for (index, source) in text.text.lines().enumerate() {
+        if Some(index) == target_index {
+            target_row = Some(rows.len());
+        }
+        // Rows past the window are never drawn, so stop once it is full. Before the target
+        // is found, the window is full at `height` rows only when there is no target.
+        match target_row {
+            Some(row) if rows.len() >= row + height => break,
+            None if target_index.is_none() && rows.len() >= height => break,
+            _ => {}
+        }
+        if wrap {
+            let wrapped = wrapped_lines(source, width, usize::MAX);
+            if wrapped.is_empty() {
+                rows.push(String::new());
+            } else {
+                rows.extend(wrapped);
+            }
+        } else {
+            rows.push(cut_cells(source, width));
+        }
+    }
+    let start = target_row.map_or(0, |row| list_window(row, rows.len(), height));
+    let highlight = target_row.map(|row| row - start);
+    let lines = rows.into_iter().skip(start).take(height).collect();
+    (lines, highlight)
+}
+
+/// The start of `line` that fits in `width` cells.
+fn cut_cells(line: &str, width: usize) -> String {
+    let mut output = String::new();
+    let mut cells = 0;
+    for glyph in line.graphemes(true) {
+        let size = cell_width(glyph, cells, TAB_WIDTH);
+        if cells + size > width {
+            break;
+        }
+        output.push_str(glyph);
+        cells += size;
+    }
+    output
+}
+
 /// Wraps `text` to `width` cells, one line per source line, at most `limit` lines.
 pub fn wrapped_lines(text: &str, width: usize, limit: usize) -> Vec<String> {
     let mut output = Vec::new();
+    // Nothing fits in zero cells, and the caller asked for no lines.
+    if width == 0 || limit == 0 {
+        return output;
+    }
     for line in text.lines() {
         let mut current = String::new();
         let mut cells = 0;
         for glyph in line.graphemes(true) {
             let size = cell_width(glyph, cells, TAB_WIDTH);
-            if cells + size > width {
+            // A glyph wider than the whole width still goes on its own line, rather than
+            // leaving an empty line behind.
+            if cells + size > width && !current.is_empty() {
                 output.push(std::mem::take(&mut current));
                 if output.len() == limit {
                     return output;
@@ -879,8 +991,32 @@ pub fn wrapped_lines(text: &str, width: usize, limit: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LineInput, Row, Style, input_line, list_window, paint_input};
-    use crate::popup::input::Motion;
+    use super::{
+        LineInput, Row, Style, cut_cells, input_line, list_window, paint_input, preview_rows,
+        wrapped_lines,
+    };
+    use crate::popup::{input::Motion, list::PreviewText};
+
+    #[test]
+    fn wrapped_lines_never_starts_with_an_empty_line() {
+        // A glyph wider than the width goes alone on its line, with no empty line before it.
+        assert_eq!(wrapped_lines("漢字", 1, 10), vec!["漢", "字"]);
+        assert_eq!(wrapped_lines("漢字", 2, 10), vec!["漢", "字"]);
+        assert_eq!(wrapped_lines("abcdef", 4, 10), vec!["abcd", "ef"]);
+    }
+
+    #[test]
+    fn wrapped_lines_keeps_source_lines_and_limit() {
+        assert_eq!(wrapped_lines("a\n\nb", 5, 10), vec!["a", "", "b"]);
+        assert_eq!(wrapped_lines("abcdef", 2, 2), vec!["ab", "cd"]);
+        assert_eq!(wrapped_lines("", 5, 10), Vec::<String>::new());
+    }
+
+    #[test]
+    fn wrapped_lines_zero_width_or_limit_is_empty() {
+        assert!(wrapped_lines("abc", 0, 10).is_empty());
+        assert!(wrapped_lines("abc", 5, 0).is_empty());
+    }
 
     #[test]
     fn input_marker_stays_at_the_edge_before_the_status() {
@@ -915,5 +1051,110 @@ mod tests {
         assert_eq!(list_window(2, 3, 5), 0);
         assert_eq!(list_window(0, 0, 5), 0);
         assert_eq!(list_window(0, 0, 0), 0);
+    }
+
+    /// A preview text of `count` lines, `line 1` to `line N`, from source line `first`.
+    fn preview_text(first: usize, count: usize) -> PreviewText {
+        let text = (first..first + count)
+            .map(|n| format!("line {n}\n"))
+            .collect();
+        PreviewText::new(text, first, None)
+    }
+
+    /// The rows of a preview with the source lines of `count` lines from line 1.
+    fn rows_of(
+        text: &PreviewText,
+        target: Option<usize>,
+        height: usize,
+    ) -> (Vec<String>, Option<usize>) {
+        preview_rows(text, target, 20, height, false)
+    }
+
+    #[test]
+    fn preview_without_target_starts_at_the_top() {
+        let text = preview_text(1, 100);
+        let (lines, highlight) = rows_of(&text, None, 3);
+        assert_eq!(lines, vec!["line 1", "line 2", "line 3"]);
+        assert_eq!(highlight, None);
+    }
+
+    #[test]
+    fn preview_centers_the_target_line() {
+        let text = preview_text(1, 100);
+        let (lines, highlight) = rows_of(&text, Some(50), 10);
+        assert_eq!(lines.len(), 10);
+        assert_eq!(lines[0], "line 45");
+        assert_eq!(highlight, Some(5));
+        assert_eq!(lines[5], "line 50");
+    }
+
+    #[test]
+    fn preview_clamps_the_window_at_the_start() {
+        let text = preview_text(1, 100);
+        let (lines, highlight) = rows_of(&text, Some(2), 10);
+        assert_eq!(lines[0], "line 1");
+        assert_eq!(highlight, Some(1));
+    }
+
+    #[test]
+    fn preview_clamps_the_window_at_the_end() {
+        let text = preview_text(1, 100);
+        let (lines, highlight) = rows_of(&text, Some(98), 10);
+        assert_eq!(lines.len(), 10);
+        assert_eq!(lines[0], "line 91");
+        assert_eq!(lines[9], "line 100");
+        assert_eq!(highlight, Some(7));
+        assert_eq!(lines[7], "line 98");
+    }
+
+    #[test]
+    fn preview_centers_within_a_window_that_starts_later() {
+        // The text starts at line 40, so the target is the eleventh row of it.
+        let text = preview_text(40, 21);
+        let (lines, highlight) = rows_of(&text, Some(50), 4);
+        assert_eq!(lines[0], "line 48");
+        assert_eq!(highlight, Some(2));
+        assert_eq!(lines[2], "line 50");
+    }
+
+    #[test]
+    fn preview_target_outside_the_text_starts_at_its_top() {
+        let text = preview_text(1, 5);
+        let (lines, highlight) = rows_of(&text, Some(50), 3);
+        assert_eq!(lines, vec!["line 1", "line 2", "line 3"]);
+        assert_eq!(highlight, None);
+    }
+
+    #[test]
+    fn preview_truncates_long_lines_by_default() {
+        let text = PreviewText::new("abcdefghij\nxy\n".into(), 1, None);
+        assert_eq!(preview_rows(&text, None, 4, 5, false).0, vec!["abcd", "xy"]);
+    }
+
+    #[test]
+    fn preview_wraps_long_lines_when_asked() {
+        let text = PreviewText::new("abcdefghij\nxy\n".into(), 1, None);
+        assert_eq!(
+            preview_rows(&text, None, 4, 5, true).0,
+            vec!["abcd", "efgh", "ij", "xy"]
+        );
+    }
+
+    #[test]
+    fn preview_highlights_the_first_wrapped_row_of_the_target() {
+        let text = PreviewText::new("abcdefgh\nXY\nZ\n".into(), 1, None);
+        let (lines, highlight) = preview_rows(&text, Some(2), 4, 10, true);
+        assert_eq!(lines, vec!["abcd", "efgh", "XY", "Z"]);
+        assert_eq!(highlight, Some(2));
+        // Truncated, the same target is one row.
+        let (lines, highlight) = preview_rows(&text, Some(2), 4, 10, false);
+        assert_eq!(lines, vec!["abcd", "XY", "Z"]);
+        assert_eq!(highlight, Some(1));
+    }
+
+    #[test]
+    fn preview_cut_keeps_whole_wide_glyphs() {
+        assert_eq!(cut_cells("漢字abc", 3), "漢");
+        assert_eq!(cut_cells("abc", 0), "");
     }
 }

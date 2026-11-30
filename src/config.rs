@@ -17,6 +17,14 @@ pub struct Settings {
     pub ui: UiOptions,
     pub autocomplete: AutocompleteOptions,
     pub git: GitOptions,
+    pub finder: FinderOptions,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinderOptions {
+    /// Wrap the preview's long lines. When false, they are cut at the pane's edge.
+    pub preview_wrap: bool,
 }
 
 #[derive(Deserialize)]
@@ -113,6 +121,7 @@ struct ConfigFile {
     ui: UiOptions,
     autocomplete: AutocompleteOptions,
     git: GitOptions,
+    finder: FinderOptions,
     keymap: KeymapConfig,
     #[serde(default)]
     grammar: BTreeMap<String, GrammarOverride>,
@@ -226,6 +235,7 @@ impl Config {
                 ui: file.ui,
                 autocomplete: file.autocomplete,
                 git: file.git,
+                finder: file.finder,
             },
             keymap,
             languages: Languages::compile(file.grammar, file.languages, base)?,
@@ -264,6 +274,13 @@ mod tests {
         assert_eq!(config.settings.ui.status_bar_left.len(), 1);
         assert_eq!(config.settings.ui.status_bar_right.len(), 5);
         assert!(config.settings.autocomplete.enabled);
+        assert!(!config.settings.finder.preview_wrap);
+    }
+
+    #[test]
+    fn finder_preview_wrap_can_be_turned_on() {
+        let config = compile(table("[finder]\npreview_wrap = true\n")).unwrap();
+        assert!(config.settings.finder.preview_wrap);
     }
 
     #[test]
@@ -301,7 +318,9 @@ mod tests {
 
     #[test]
     fn one_invalid_binding_makes_the_whole_user_config_an_error() {
-        let user = table("[keymap.groups.user.any]\n\"ctrl+bogus\" = \"file:save\"\n\"ctrl+j\" = \"file:save\"\n");
+        let user = table(
+            "[keymap.groups.user.any]\n\"ctrl+bogus\" = \"file:save\"\n\"ctrl+j\" = \"file:save\"\n",
+        );
         assert!(compile(user).is_err());
     }
 
@@ -329,14 +348,25 @@ mod tests {
         let config = Config::load(&path).unwrap();
         assert!(config.theme_error.is_none());
         assert_ne!(directory(&config.theme), directory(&default));
-        assert_eq!(config.theme.style("file_list.symlink"), default.style("file_list.symlink"));
+        assert_eq!(
+            config.theme.style("file_list.symlink"),
+            default.style("file_list.symlink")
+        );
 
-        std::fs::write(&path, source.replace("theme = \"night\"", "theme = \"day\"")).unwrap();
+        std::fs::write(
+            &path,
+            source.replace("theme = \"night\"", "theme = \"day\""),
+        )
+        .unwrap();
         let config = Config::load(&path).unwrap();
         assert!(config.theme_error.is_none());
         assert_ne!(directory(&config.theme), directory(&default));
 
-        std::fs::write(&path, source.replace("theme = \"night\"", "theme = \"missing\"")).unwrap();
+        std::fs::write(
+            &path,
+            source.replace("theme = \"night\"", "theme = \"missing\""),
+        )
+        .unwrap();
         let config = Config::load(&path).unwrap();
         assert!(config.theme_error.is_some());
         assert_eq!(directory(&config.theme), directory(&default));

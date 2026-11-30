@@ -1,4 +1,7 @@
-use super::install::{LoadedGrammar, Store};
+use super::{
+    config::injection_key,
+    install::{LoadedGrammar, Store},
+};
 use crate::{
     edit::{ChangeSet, Replacement, TextEdit, apply_batch},
     theme::{TextStyle, Theme},
@@ -18,15 +21,20 @@ pub struct Highlight {
     pub style: TextStyle,
 }
 
-/// Recently computed highlight bands. Cleared on every edit.
+/// Recently computed highlight bands. Edits keep the bands they do not touch.
 const CACHE_ENTRIES: usize = 4;
 /// Lines computed beyond each side of a request, so small scrolls hit the cache.
 const MIN_MARGIN_LINES: usize = 100;
 const PRIORITY_STRIDE: usize = 1_000_000;
+/// Parsed injected fragments kept for each injected grammar.
+const INJECTED_FRAGMENTS: usize = 64;
+
+/// A computed highlight band: line range and highlights in char offsets.
+type Band = (Range<usize>, Rc<[Highlight]>);
 
 pub struct Syntax {
     tree: Option<Tree>,
-    cached: VecDeque<(Range<usize>, Rc<[Highlight]>)>,
+    cached: VecDeque<Band>,
     version: usize,
     primary: HighlightParser,
     markdown_inline: Option<HighlightParser>,
@@ -36,10 +44,57 @@ pub struct Syntax {
 struct HighlightParser {
     parser: Parser,
     capture_styles: Vec<Option<TextStyle>>,
-    /// Trees of markdown fragments from the last query, keyed by their text.
+    /// Trees of fragments (markdown inline text, or injected code), keyed by their text.
     /// Survives edits, so unchanged fragments are not reparsed.
-    fragments: Vec<(String, Tree)>,
+    fragments: FragmentCache<Tree>,
     loaded: LoadedGrammar,
+}
+
+/// Fragment trees with the text they were parsed from, oldest first. Lookups compare the
+/// text itself, so a hit always belongs to the same text.
+struct FragmentCache<T> {
+    entries: VecDeque<(String, T)>,
+}
+
+impl<T> Default for FragmentCache<T> {
+    fn default() -> Self {
+        Self {
+            entries: VecDeque::new(),
+        }
+    }
+}
+
+impl<T: Clone> FragmentCache<T> {
+    fn get(&self, text: RopeSlice<'_>) -> Option<T> {
+        self.entries
+            .iter()
+            .find(|(source, _)| same_text(text, source))
+            .map(|(_, tree)| tree.clone())
+    }
+
+    /// Removes and returns the entry for `text`.
+    fn take(&mut self, text: RopeSlice<'_>) -> Option<(String, T)> {
+        let index = self
+            .entries
+            .iter()
+            .position(|(source, _)| same_text(text, source))?;
+        self.entries.remove(index)
+    }
+
+    fn insert(&mut self, source: String, tree: T) {
+        self.entries.push_back((source, tree));
+    }
+
+    /// Drops the oldest entries until at most `limit` remain.
+    fn evict_to(&mut self, limit: usize) {
+        while self.entries.len() > limit {
+            self.entries.pop_front();
+        }
+    }
+}
+
+fn same_text(text: RopeSlice<'_>, source: &str) -> bool {
+    text.len_bytes() == source.len() && text == source
 }
 
 type Span = (Range<usize>, TextStyle, usize);
@@ -64,7 +119,7 @@ impl HighlightParser {
         Ok(Self {
             parser,
             capture_styles,
-            fragments: Vec::new(),
+            fragments: FragmentCache::default(),
             loaded,
         })
     }
@@ -115,8 +170,8 @@ impl HighlightParser {
         if self.loaded.query.is_none() {
             return;
         }
+        // Fragments not visible in this pass are dropped with `previous`.
         let mut previous = std::mem::take(&mut self.fragments);
-        let mut used = Vec::new();
         let mut cursor = block.walk();
         'walk: loop {
             let node = cursor.node();
@@ -124,19 +179,15 @@ impl HighlightParser {
             if range.start < visible.end && visible.start < range.end {
                 if is_markdown_fragment(node) {
                     let fragment = text.byte_slice(range.clone());
-                    let cached = previous
-                        .iter()
-                        .position(|(source, _)| fragment == source.as_str());
-                    let entry = match cached {
-                        Some(index) => Some(previous.swap_remove(index)),
-                        None => parse(&mut self.parser, fragment, None)
-                            .map(|tree| (fragment.to_string(), tree)),
-                    };
+                    let entry = previous.take(fragment).or_else(|| {
+                        parse(&mut self.parser, fragment, None)
+                            .map(|tree| (fragment.to_string(), tree))
+                    });
                     if let Some((source, tree)) = entry {
                         let local = visible.start.saturating_sub(range.start)
                             ..visible.end.min(range.end) - range.start;
                         self.collect(fragment, &tree, local, range.start, PRIORITY_STRIDE, spans);
-                        used.push((source, tree));
+                        self.fragments.insert(source, tree);
                     }
                 } else if cursor.goto_first_child_for_byte(visible.start).is_some() {
                     continue;
@@ -151,21 +202,17 @@ impl HighlightParser {
                 }
             }
         }
-        self.fragments = used;
     }
 }
 
 impl HighlightParser {
     fn parse_fragment(&mut self, fragment: RopeSlice<'_>) -> Option<Tree> {
-        let source = fragment.to_string();
-        if let Some((_, tree)) = self.fragments.iter().find(|(cached, _)| cached == &source) {
-            return Some(tree.clone());
+        if let Some(tree) = self.fragments.get(fragment) {
+            return Some(tree);
         }
         let tree = parse(&mut self.parser, fragment, None)?;
-        self.fragments.push((source, tree.clone()));
-        if self.fragments.len() > 64 {
-            self.fragments.remove(0);
-        }
+        self.fragments.insert(fragment.to_string(), tree.clone());
+        self.fragments.evict_to(INJECTED_FRAGMENTS);
         Some(tree)
     }
 }
@@ -208,24 +255,31 @@ impl InjectionHighlighter {
             let Some(language) = language else {
                 continue;
             };
-            let Some(grammar) = self.grammars.get(&injection_key(&language)).cloned() else {
+            let Some(grammar) = self.grammars.get(&injection_key(&language)) else {
                 continue;
             };
             for range in content {
                 if range.start < visible.end && visible.start < range.end {
-                    ranges.push((grammar.clone(), range));
+                    ranges.push((grammar.as_str(), range));
                 }
             }
         }
 
+        // The store remembers failed loads, so a missing grammar is not looked up again.
         for (grammar, range) in ranges {
-            if !self.parsers.contains_key(&grammar)
-                && let Ok(Some(loaded)) = self.store.load(&grammar, None)
-                && let Ok(parser) = HighlightParser::new(loaded, &self.theme)
-            {
-                self.parsers.insert(grammar.clone(), parser);
+            if !self.parsers.contains_key(grammar) {
+                let Some(parser) = self
+                    .store
+                    .load(grammar, None)
+                    .ok()
+                    .flatten()
+                    .and_then(|loaded| HighlightParser::new(loaded, &self.theme).ok())
+                else {
+                    continue;
+                };
+                self.parsers.insert(grammar.to_owned(), parser);
             }
-            let Some(parser) = self.parsers.get_mut(&grammar) else {
+            let Some(parser) = self.parsers.get_mut(grammar) else {
                 continue;
             };
             let fragment = text.byte_slice(range.clone());
@@ -237,13 +291,6 @@ impl InjectionHighlighter {
             parser.collect(fragment, &tree, local, range.start, 0, spans);
         }
     }
-}
-
-fn injection_key(name: &str) -> String {
-    name.chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
 }
 
 impl Syntax {
@@ -336,6 +383,7 @@ impl Syntax {
         theme: &Theme,
     ) {
         if self.primary.loaded.injection_query.is_some() {
+            self.cached.clear();
             self.injections = Some(InjectionHighlighter {
                 store,
                 grammars,
@@ -360,11 +408,20 @@ impl Syntax {
             .tree
             .take()
             .filter(|_| self.version == change.before_version);
+        // The smallest edited byte and the shortest unchanged tail. Both are taken in the
+        // text before each batch. Every edit keeps the bytes before its start and the bytes
+        // after its end, so these bounds hold for the whole change.
+        let mut edited_start = usize::MAX;
+        let mut edited_tail = usize::MAX;
         if let Some(tree) = &mut old {
             let mut before = change.before.clone();
             for (index, batch) in change.batches.iter().enumerate() {
+                let before_len = before.len_bytes();
                 for edit in batch.iter().rev() {
-                    tree.edit(&input_edit(&before, edit));
+                    let input = input_edit(&before, edit);
+                    edited_start = edited_start.min(input.start_byte);
+                    edited_tail = edited_tail.min(before_len - input.old_end_byte);
+                    tree.edit(&input);
                 }
                 if index + 1 < change.batches.len() {
                     apply_batch(&mut before, batch);
@@ -372,8 +429,16 @@ impl Syntax {
             }
         }
         self.tree = parse(&mut self.primary.parser, text.slice(..), old.as_ref());
+        match (&old, &self.tree) {
+            (Some(old), Some(new)) => {
+                let invalidation =
+                    Invalidation::new(change, text, old, new, edited_start, edited_tail);
+                retain_bands(&mut self.cached, &invalidation);
+            }
+            // Without the old tree there is no way to tell what changed.
+            _ => self.cached.clear(),
+        }
         self.version = change.after_version;
-        self.cached.clear();
     }
 
     pub fn highlights(&mut self, text: &Rope, lines: Range<usize>) -> Option<Rc<[Highlight]>> {
@@ -388,7 +453,7 @@ impl Syntax {
             .iter()
             .position(|(range, _)| range.start <= lines.start && lines.end <= range.end)
         {
-            let entry = self.cached.remove(index).unwrap();
+            let entry = self.cached.remove(index)?;
             let highlights = entry.1.clone();
             self.cached.push_front(entry);
             return Some(highlights);
@@ -427,6 +492,98 @@ impl Syntax {
         self.cached.push_front((band, highlights.clone()));
         self.cached.truncate(CACHE_ENTRIES);
         Some(highlights)
+    }
+}
+
+/// Which cached bands survive an edit. Bands are in old line and char coordinates.
+struct Invalidation {
+    /// Bands ending at or before this line (in old and new coordinates alike) are unchanged.
+    prefix_end: usize,
+    /// Bands starting after this old line, as a signed value, are unchanged apart from
+    /// the shift by `line_delta` and `char_delta`.
+    suffix_start: isize,
+    line_delta: isize,
+    char_delta: isize,
+}
+
+impl Invalidation {
+    fn new(
+        change: &ChangeSet,
+        text: &Rope,
+        old: &Tree,
+        new: &Tree,
+        edited_start: usize,
+        edited_tail: usize,
+    ) -> Self {
+        let old_len = change.before.len_bytes();
+        let new_len = text.len_bytes();
+        let start = edited_start.min(old_len).min(new_len);
+        let tail = edited_tail.min(old_len - start).min(new_len - start);
+        // Bytes before `dirty_start` and after `dirty_end` (in the new text) match the old text
+        // and keep their syntax, apart from what tree-sitter reports as changed.
+        let mut dirty_start = previous_sibling_start(new, start).min(start);
+        let mut dirty_end = new_len - tail;
+        for range in old.changed_ranges(new) {
+            dirty_start = dirty_start.min(range.start_byte);
+            dirty_end = dirty_end.max(range.end_byte);
+        }
+        let line_delta = text.len_lines() as isize - change.before.len_lines() as isize;
+        let char_delta = text.len_chars() as isize - change.before.len_chars() as isize;
+        // Lines starting after the unchanged tail (old) and after `dirty_end` (new) differ
+        // only by `line_delta`, so both limits are compared in old coordinates.
+        let tail_line = change.before.byte_to_line(old_len - tail) as isize;
+        let dirty_end_line = text.byte_to_line(dirty_end) as isize;
+        Self {
+            prefix_end: text.byte_to_line(dirty_start),
+            suffix_start: tail_line.max(dirty_end_line - line_delta),
+            line_delta,
+            char_delta,
+        }
+    }
+}
+
+/// Keeps the bands that `invalidation` leaves valid, shifting the ones after the edit.
+/// Bands that overlap the edit are dropped.
+fn retain_bands(cached: &mut VecDeque<Band>, invalidation: &Invalidation) {
+    let shift_line = |line: usize| (line as isize + invalidation.line_delta) as usize;
+    let shift_char = |offset: usize| (offset as isize + invalidation.char_delta) as usize;
+    for (lines, highlights) in std::mem::take(cached) {
+        if lines.end <= invalidation.prefix_end {
+            cached.push_back((lines, highlights));
+        } else if lines.start as isize > invalidation.suffix_start {
+            let lines = shift_line(lines.start)..shift_line(lines.end);
+            let highlights = if invalidation.char_delta == 0 {
+                highlights
+            } else {
+                highlights
+                    .iter()
+                    .map(|highlight| Highlight {
+                        range: shift_char(highlight.range.start)..shift_char(highlight.range.end),
+                        style: highlight.style,
+                    })
+                    .collect::<Vec<_>>()
+                    .into()
+            };
+            cached.push_back((lines, highlights));
+        }
+    }
+}
+
+/// Start of the sibling before the node at `byte`, climbing to an ancestor if the node has
+/// none. Queries can match a node against its previous sibling, so that sibling is also
+/// recomputed after an edit.
+fn previous_sibling_start(tree: &Tree, byte: usize) -> usize {
+    let Some(mut node) = tree.root_node().descendant_for_byte_range(byte, byte) else {
+        return byte;
+    };
+    loop {
+        if let Some(previous) = node.prev_sibling() {
+            return previous.start_byte();
+        }
+        match node.parent() {
+            Some(parent) => node = parent,
+            None => return byte,
+        }
     }
 }
 
@@ -690,6 +847,127 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, 5);
+    }
+
+    #[test]
+    fn fragment_cache_matches_text_and_evicts_oldest() {
+        let mut cache = FragmentCache::<u32>::default();
+        let a = Rope::from_str("a");
+        let b = Rope::from_str("b");
+        let c = Rope::from_str("c");
+        cache.insert("a".to_owned(), 10);
+        cache.insert("b".to_owned(), 20);
+        assert_eq!(cache.get(a.slice(..)), Some(10));
+        assert_eq!(cache.get(c.slice(..)), None);
+        assert_eq!(cache.take(b.slice(..)).map(|(_, value)| value), Some(20));
+        assert_eq!(cache.get(b.slice(..)), None);
+
+        // Eviction drops the oldest entries first.
+        let mut cache = FragmentCache::<usize>::default();
+        for index in 0..100 {
+            cache.insert(index.to_string(), index);
+        }
+        cache.evict_to(64);
+        for index in 0..100 {
+            let text = Rope::from_str(&index.to_string());
+            assert_eq!(
+                cache.get(text.slice(..)).is_some(),
+                index >= 36,
+                "entry {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn retain_bands_keeps_before_drops_overlapping_and_shifts_after() {
+        let band = |lines: Range<usize>, chars: Range<usize>| -> Band {
+            let style = TextStyle::default();
+            (
+                lines,
+                Rc::from(vec![Highlight {
+                    range: chars,
+                    style,
+                }]),
+            )
+        };
+        let mut cached: VecDeque<Band> = VecDeque::from(vec![
+            band(0..10, 0..5),
+            band(10..20, 20..30),
+            band(40..50, 100..110),
+            band(60..70, 200..210),
+        ]);
+        let invalidation = Invalidation {
+            prefix_end: 15,
+            suffix_start: 45,
+            line_delta: 2,
+            char_delta: 5,
+        };
+        retain_bands(&mut cached, &invalidation);
+        // Each band holds one highlight, so compare its line and char ranges.
+        let summary: Vec<_> = cached
+            .iter()
+            .map(|(lines, highlights)| {
+                assert_eq!(highlights.len(), 1);
+                (lines.clone(), highlights[0].range.clone())
+            })
+            .collect();
+        assert_eq!(summary, [(0..10, 0..5), (62..72, 205..215)]);
+    }
+
+    /// Per-char styles of `range`, so bands of different extent can be compared.
+    fn styles_in(highlights: &[Highlight], range: Range<usize>) -> Vec<Option<TextStyle>> {
+        range
+            .map(|index| {
+                highlights
+                    .iter()
+                    .find(|highlight| highlight.range.contains(&index))
+                    .map(|highlight| highlight.style)
+            })
+            .collect()
+    }
+
+    /// Edits far from the requested bands must leave their cached highlights equal to a
+    /// fresh parse, both for bands before the edit and for bands after it.
+    #[test]
+    fn edited_cache_matches_a_fresh_highlight() {
+        let store = crate::syntax::install::Store::new().unwrap();
+        let Ok(Some(loaded)) = store.load("lua", None) else {
+            eprintln!("skipped: the lua grammar is not installed");
+            return;
+        };
+        let theme = Theme::with_overrides(toml::Table::new()).unwrap();
+        let source = "local function f(x)\n  return x\nend\n\n".repeat(150);
+        let mut buffer = Buffer::from_input(&source);
+        let mut syntax = Syntax::new(loaded, buffer.text(), buffer.version(), &theme).unwrap();
+        // Bands 0..105 and 350..555 are cached. The edit adds one line at line 200, so the
+        // lower band moves to 351..556 and the upper band is unchanged.
+        syntax.highlights(buffer.text(), 0..5).unwrap();
+        syntax.highlights(buffer.text(), 450..455).unwrap();
+
+        let start = buffer.text().line_to_char(200);
+        buffer.set_selections(vec![Selection::cursor(start)]);
+        let change = buffer.type_text("local a = 1\n", Edit::Command, 0).unwrap();
+        syntax.update(&change, buffer.text());
+
+        let text = buffer.text();
+        let loaded = store.load("lua", None).unwrap().unwrap();
+        let mut fresh = Syntax::new(loaded, text, buffer.version(), &theme).unwrap();
+        // 350..352 starts just before the moved band, so a band kept at its old position would
+        // be wrong there.
+        for lines in [0..5, 350..352, 450..455] {
+            let range = text.line_to_char(lines.start)..text.line_to_char(lines.end);
+            let cached = syntax.highlights(text, lines.clone()).unwrap();
+            let expected = fresh.highlights(text, lines).unwrap();
+            let styles = styles_in(&expected, range.clone());
+            assert!(
+                styles.iter().any(Option::is_some),
+                "no styled text to compare"
+            );
+            assert!(
+                styles_in(&cached, range.clone()) == styles,
+                "cached highlights differ from a fresh parse"
+            );
+        }
     }
 
     /// Typing the Lua sample one character at a time updates the tree incrementally. The

@@ -66,18 +66,21 @@ const NAMED_KEYS: &[(&str, KeyCode)] = &[
     ("mediaplaypause", KeyCode::Media(MediaKeyCode::PlayPause)),
     ("mediareverse", KeyCode::Media(MediaKeyCode::Reverse)),
     ("mediastop", KeyCode::Media(MediaKeyCode::Stop)),
-    ("mediafastforward", KeyCode::Media(MediaKeyCode::FastForward)),
+    (
+        "mediafastforward",
+        KeyCode::Media(MediaKeyCode::FastForward),
+    ),
     ("mediarewind", KeyCode::Media(MediaKeyCode::Rewind)),
     ("medianexttrack", KeyCode::Media(MediaKeyCode::TrackNext)),
-    ("mediaprevtrack", KeyCode::Media(MediaKeyCode::TrackPrevious)),
+    (
+        "mediaprevtrack",
+        KeyCode::Media(MediaKeyCode::TrackPrevious),
+    ),
     ("mediarecord", KeyCode::Media(MediaKeyCode::Record)),
     ("volumedown", KeyCode::Media(MediaKeyCode::LowerVolume)),
     ("volumeup", KeyCode::Media(MediaKeyCode::RaiseVolume)),
     ("volumemute", KeyCode::Media(MediaKeyCode::MuteVolume)),
-    (
-        "leftshift",
-        KeyCode::Modifier(ModifierKeyCode::LeftShift),
-    ),
+    ("leftshift", KeyCode::Modifier(ModifierKeyCode::LeftShift)),
     (
         "leftcontrol",
         KeyCode::Modifier(ModifierKeyCode::LeftControl),
@@ -86,10 +89,7 @@ const NAMED_KEYS: &[(&str, KeyCode)] = &[
     ("leftsuper", KeyCode::Modifier(ModifierKeyCode::LeftSuper)),
     ("lefthyper", KeyCode::Modifier(ModifierKeyCode::LeftHyper)),
     ("leftmeta", KeyCode::Modifier(ModifierKeyCode::LeftMeta)),
-    (
-        "rightshift",
-        KeyCode::Modifier(ModifierKeyCode::RightShift),
-    ),
+    ("rightshift", KeyCode::Modifier(ModifierKeyCode::RightShift)),
     (
         "rightcontrol",
         KeyCode::Modifier(ModifierKeyCode::RightControl),
@@ -740,7 +740,9 @@ impl Keymap {
     pub fn compile(config: &KeymapConfig) -> Result<Self, String> {
         let mut root = BindingNode::default();
         for name in &config.mount {
-            let builtin = BUILTIN_GROUPS.iter().find(|(known, _)| *known == name.as_str());
+            let builtin = BUILTIN_GROUPS
+                .iter()
+                .find(|(known, _)| *known == name.as_str());
             let user = config.groups.get(name);
             if builtin.is_none() && user.is_none() && name != USER_GROUP {
                 return Err(format!("Unknown keymap group: {name}"));
@@ -836,8 +838,7 @@ mod tests {
             for modifiers in modifier_sets() {
                 let key = Key::new(code, modifiers);
                 let label = key.config_label();
-                let parsed = Key::parse(&label)
-                    .unwrap_or_else(|error| panic!("{label}: {error}"));
+                let parsed = Key::parse(&label).unwrap_or_else(|error| panic!("{label}: {error}"));
                 assert_eq!(parsed, key, "label {label}");
             }
         }
@@ -866,10 +867,19 @@ mod tests {
     #[test]
     fn shifted_punctuation_matches_without_shift() {
         let event = |code, modifiers| Key::from(KeyEvent::new(code, modifiers));
-        assert_eq!(event(KeyCode::Char('|'), KeyModifiers::SHIFT), Key::parse("|").unwrap());
-        assert_eq!(Key::parse("ctrl+shift+|").unwrap(), Key::parse("ctrl+|").unwrap());
         assert_eq!(
-            event(KeyCode::Char('?'), KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+            event(KeyCode::Char('|'), KeyModifiers::SHIFT),
+            Key::parse("|").unwrap()
+        );
+        assert_eq!(
+            Key::parse("ctrl+shift+|").unwrap(),
+            Key::parse("ctrl+|").unwrap()
+        );
+        assert_eq!(
+            event(
+                KeyCode::Char('?'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            ),
             Key::parse("ctrl+?").unwrap()
         );
         assert_eq!(
@@ -896,7 +906,10 @@ mod tests {
     fn default_pipe_binding_matches_shifted_bar() {
         let keymap = user_keymap("");
         // ctrl+| is a top-level key. Its shifted-bar event matches it.
-        let event = KeyEvent::new(KeyCode::Char('|'), KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+        let event = KeyEvent::new(
+            KeyCode::Char('|'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
         let action = keymap
             .advance(None, Key::from(event))
             .and_then(|pipe| pipe.action(false).map(|action| action.commands().to_vec()));
@@ -947,7 +960,11 @@ mod tests {
         // A prefix key that is bound runs its command on Space, shown as `Space  <label>`.
         let keymap = user_keymap("[any]\n\"ctrl+j\" = \"file:save\"\n\"ctrl+j g\" = \"file:open\"");
         let prefix = keymap.advance(None, Key::parse("ctrl+j").unwrap()).unwrap();
-        assert!(prefix.action(false).is_some_and(|action| action.commands() == [find("file:save").unwrap()]));
+        assert!(
+            prefix
+                .action(false)
+                .is_some_and(|action| action.commands() == [find("file:save").unwrap()])
+        );
         let hints = prefix.action(false).and_then(|action| action.hints.clone());
         assert!(hints.is_some_and(|hints| hints.iter().any(|hint| hint == "Space  File: Save")));
     }
@@ -963,7 +980,10 @@ mod tests {
         let prefix = keymap.advance(None, Key::parse("ctrl+j").unwrap()).unwrap();
         let next = keymap.advance(Some(&prefix), space).unwrap();
         assert!(commands(&next) == Some(vec![find("file:save").unwrap()]));
-        assert!(next.action(false).is_some_and(|action| action.hints.is_none()));
+        assert!(
+            next.action(false)
+                .is_some_and(|action| action.hints.is_none())
+        );
         // A Space binding of its own wins over the prefix command.
         let prefix = keymap.advance(None, Key::parse("ctrl+k").unwrap()).unwrap();
         let next = keymap.advance(Some(&prefix), space).unwrap();
@@ -982,7 +1002,11 @@ mod tests {
         let commands_of = |text| {
             keymap
                 .advance(None, Key::parse(text).unwrap())
-                .and_then(|prefix| prefix.action(false).map(|action| action.commands().to_vec()))
+                .and_then(|prefix| {
+                    prefix
+                        .action(false)
+                        .map(|action| action.commands().to_vec())
+                })
                 .unwrap()
         };
         assert!(commands_of("ctrl+j") == [find("file:save").unwrap()]);
@@ -993,7 +1017,10 @@ mod tests {
 
     #[test]
     fn uppercase_letter_means_shift() {
-        assert_eq!(Key::parse("alt+A").unwrap(), Key::parse("alt+shift+a").unwrap());
+        assert_eq!(
+            Key::parse("alt+A").unwrap(),
+            Key::parse("alt+shift+a").unwrap()
+        );
         assert_eq!(Key::parse("A").unwrap(), Key::parse("shift+a").unwrap());
         let event = KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT | KeyModifiers::ALT);
         assert_eq!(Key::from(event), Key::parse("alt+shift+a").unwrap());
@@ -1033,7 +1060,10 @@ mod tests {
             groups,
         };
         let error = Keymap::compile(&config).err().unwrap();
-        assert!(error.contains("ctrl+bogus") && error.contains("ctrl+u"), "{error}");
+        assert!(
+            error.contains("ctrl+bogus") && error.contains("ctrl+u"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1044,7 +1074,11 @@ mod tests {
         let action = |text, selected| {
             keymap
                 .advance(None, Key::parse(text).unwrap())
-                .and_then(|prefix| prefix.action(selected).map(|action| action.commands().to_vec()))
+                .and_then(|prefix| {
+                    prefix
+                        .action(selected)
+                        .map(|action| action.commands().to_vec())
+                })
         };
         assert!(action("ctrl+c", false) == Some(vec![find("edit:copy").unwrap()]));
         assert!(action("ctrl+c", true) == Some(vec![find("file:save").unwrap()]));
@@ -1066,12 +1100,18 @@ mod tests {
         };
         let keymap = Keymap::compile(&config).unwrap();
         let ctrl_s = Key::parse("ctrl+s").unwrap();
-        let commands = keymap
-            .advance(None, ctrl_s)
-            .and_then(|prefix| prefix.action(false).map(|action| action.commands().to_vec()));
+        let commands = keymap.advance(None, ctrl_s).and_then(|prefix| {
+            prefix
+                .action(false)
+                .map(|action| action.commands().to_vec())
+        });
         assert!(commands == Some(vec![find("file:open").unwrap()]));
         // The other core binding is still there.
-        assert!(keymap.advance(None, Key::parse("ctrl+q").unwrap()).is_some());
+        assert!(
+            keymap
+                .advance(None, Key::parse("ctrl+q").unwrap())
+                .is_some()
+        );
     }
 
     #[test]
@@ -1095,7 +1135,8 @@ mod tests {
 
     #[test]
     fn default_mounts_bind_the_built_in_groups() {
-        let config: KeymapConfig = toml::from_str("mount = [\"alty\", \"core\", \"user\"]").unwrap();
+        let config: KeymapConfig =
+            toml::from_str("mount = [\"alty\", \"core\", \"user\"]").unwrap();
         assert!(Keymap::compile(&config).is_ok());
     }
 
@@ -1106,7 +1147,11 @@ mod tests {
         let commands = |text: &str, selected| {
             keymap
                 .advance(None, Key::parse(text).unwrap())
-                .and_then(|prefix| prefix.action(selected).map(|action| action.commands().to_vec()))
+                .and_then(|prefix| {
+                    prefix
+                        .action(selected)
+                        .map(|action| action.commands().to_vec())
+                })
         };
         assert!(commands("alt+h", false) == Some(vec![find("nav:left").unwrap()]));
         assert!(commands("alt+shift+h", false) == Some(vec![find("edit:select_left").unwrap()]));

@@ -1,8 +1,10 @@
+use super::worker::{LazyWorker, Unavailable, recv_batch};
 use std::{
+    collections::HashSet,
     env, fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::Mutex,
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -124,7 +126,9 @@ pub(crate) fn path_kind(path: &Path) -> Option<FileKind> {
 pub(crate) fn entry_kind(entry: &fs::DirEntry) -> Option<FileKind> {
     let file_type = entry.file_type().ok()?;
     Some(FileKind::from_type(file_type, || {
-        entry.metadata().is_ok_and(|metadata| is_executable(&metadata))
+        entry
+            .metadata()
+            .is_ok_and(|metadata| is_executable(&metadata))
     }))
 }
 
@@ -135,8 +139,7 @@ type Listing = (PathBuf, Vec<(PathBuf, FileKind)>, bool);
 /// Most files a scan outside a git repository lists. Past it, the listing is truncated.
 const WORKSPACE_FILE_LIMIT: usize = 20_000;
 
-/// Time a scan outside a git repository may take. The scan runs on the UI thread, so it stops
-/// early and the listing is truncated.
+/// Time a scan outside a git repository may take. It stops early and the listing is truncated.
 const WORKSPACE_SCAN_BUDGET: Duration = Duration::from_millis(300);
 
 /// Whether a scan must stop: the file limit is reached or the time budget is spent.
@@ -148,45 +151,188 @@ fn scan_exhausted(files: usize, started: Instant) -> bool {
 /// user edits. Symlinked folders are never entered, since `DirEntry::file_type` does not follow
 /// links, so a loop cannot happen.
 fn is_virtual_tree(path: &Path) -> bool {
-    cfg!(unix) && ["/proc", "/sys", "/dev"].iter().any(|root| path.starts_with(root))
+    cfg!(unix)
+        && ["/proc", "/sys", "/dev"]
+            .iter()
+            .any(|root| path.starts_with(root))
 }
 
 /// How long a scanned listing is reused. Reopening the goto palette within this time does
-/// not walk the tree again. The first open after it always scans.
+/// not walk the tree again. Past it, the palette shows the old listing while a new scan runs.
 const LISTING_TTL: Duration = Duration::from_secs(2);
 
-struct CachedListing {
+/// The workspace a scan lists: the folder, and whether hidden entries are walked.
+#[derive(Clone, PartialEq, Eq)]
+struct ScanKey {
     cwd: PathBuf,
     hidden: bool,
+}
+
+struct CachedListing {
+    key: ScanKey,
     scanned: Instant,
     listing: Listing,
 }
 
-static LISTING: Mutex<Option<CachedListing>> = Mutex::new(None);
+/// The workspace listing of the goto palette, owned by the app. Scans run on a worker thread,
+/// so reading the listing never blocks.
+#[derive(Default)]
+pub(super) struct Workspace {
+    worker: Option<LazyWorker<ScanKey, (ScanKey, Listing)>>,
+    cache: Option<CachedListing>,
+    /// The scan that was requested and has not finished yet.
+    pending: Option<ScanKey>,
+}
 
-pub(super) fn workspace_files(hidden: bool) -> Result<Listing, String> {
-    let current = env::current_dir().map_err(|error| error.to_string())?;
-    if let Ok(cache) = LISTING.lock()
-        && let Some(cached) = cache.as_ref()
-        && cached.cwd == current
-        && cached.hidden == hidden
-        && cached.scanned.elapsed() < LISTING_TTL
-    {
-        return Ok(cached.listing.clone());
+impl Workspace {
+    /// The files of the workspace as the last scan found them. The listing comes from the
+    /// cache, and a scan is queued when the cache is missing or older than `LISTING_TTL`. Until
+    /// `poll` reports the scan, the listing may be empty, or an older listing of the same folder.
+    pub(super) fn listing(&mut self, hidden: bool) -> Result<Listing, String> {
+        let cwd = env::current_dir().map_err(|error| error.to_string())?;
+        let key = ScanKey { cwd, hidden };
+        let fresh = self
+            .cache
+            .as_ref()
+            .is_some_and(|cached| cached.key == key && cached.scanned.elapsed() < LISTING_TTL);
+        if !fresh && self.pending.as_ref() != Some(&key) {
+            self.request_scan(key.clone());
+        }
+        Ok(match &self.cache {
+            Some(cached) if cached.key.cwd == key.cwd => cached.listing.clone(),
+            _ => (key.cwd, Vec::new(), false),
+        })
     }
-    let listing = scan_workspace(current.clone(), hidden);
-    if let Ok(mut cache) = LISTING.lock() {
-        *cache = Some(CachedListing {
-            cwd: current,
-            hidden,
+
+    /// Queues a scan of `key` on the worker. If no worker thread can run, the scan runs here.
+    fn request_scan(&mut self, key: ScanKey) {
+        let worker = self
+            .worker
+            .get_or_insert_with(|| LazyWorker::new("workspace", run_scans));
+        match worker.submit(key.clone()) {
+            Ok(()) => self.pending = Some(key),
+            Err(Unavailable) => {
+                let listing = scan_workspace(key.cwd.clone(), key.hidden);
+                self.store(key, listing);
+            }
+        }
+    }
+
+    fn store(&mut self, key: ScanKey, listing: Listing) {
+        self.cache = Some(CachedListing {
+            key,
             scanned: Instant::now(),
-            listing: listing.clone(),
+            listing,
         });
     }
-    Ok(listing)
+
+    /// Takes the scans that finished since the last call. Returns whether the listing changed.
+    pub(super) fn poll(&mut self) -> bool {
+        let Some(worker) = &self.worker else {
+            return false;
+        };
+        let finished: Vec<(ScanKey, Listing)> = worker.results.try_iter().collect();
+        let changed = !finished.is_empty();
+        for (key, listing) in finished {
+            if self.pending.as_ref() == Some(&key) {
+                self.pending = None;
+            }
+            self.store(key, listing);
+        }
+        changed
+    }
+
+    /// Whether a workspace scan is running.
+    pub(super) fn scanning(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
+/// Runs queued scans. Of a batch only the newest is scanned, since the others are stale.
+fn run_scans(jobs: mpsc::Receiver<ScanKey>, results: mpsc::Sender<(ScanKey, Listing)>) {
+    while let Some(mut batch) = recv_batch(&jobs) {
+        let Some(key) = batch.pop() else {
+            continue;
+        };
+        let listing = scan_workspace(key.cwd.clone(), key.hidden);
+        if results.send((key, listing)).is_err() {
+            break;
+        }
+    }
+}
+
+/// The NUL-terminated records of `git ls-files -z` output.
+fn records<'a>(output: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
+    output
+        .split(|&byte| byte == 0)
+        .filter(|record| !record.is_empty())
+}
+
+/// The output of `git ls-files -z <args>` in `root`, or `None` if git fails.
+fn git_ls_files(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let output = git_at(root)
+        .arg("ls-files")
+        .arg("-z")
+        .args(args)
+        .output()
+        .ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+/// Whether a listed path is a file: a folder never is, and a symlink only when it resolves to
+/// a file, as `Path::is_file` would.
+fn is_listed_file(path: &Path, kind: FileKind) -> bool {
+    match kind {
+        FileKind::Directory => false,
+        FileKind::Symlink => path.is_file(),
+        _ => true,
+    }
+}
+
+/// The files of a git repository at `root`: tracked files, then untracked ones. The kind of a
+/// tracked file comes from its index mode, so it needs no lstat. Only untracked files are
+/// stat'ed. `None` if git fails.
+fn git_files(root: &Path) -> Option<Vec<(PathBuf, FileKind)>> {
+    let staged = git_ls_files(root, &["--stage"])?;
+    let deleted = git_ls_files(root, &["--deleted"])?;
+    let untracked = git_ls_files(root, &["--others", "--exclude-standard"])?;
+    let deleted: HashSet<&[u8]> = records(&deleted).collect();
+    let mut files = Vec::new();
+    for record in records(&staged) {
+        // Each record is `<mode> <object> <stage>TAB<path>`.
+        let Some(tab) = record.iter().position(|&byte| byte == b'\t') else {
+            continue;
+        };
+        let (meta, name) = (&record[..tab], &record[tab + 1..]);
+        if deleted.contains(name) {
+            continue;
+        }
+        let kind = match meta.split(|&byte| byte == b' ').next() {
+            Some(b"100755") => FileKind::Executable,
+            Some(b"120000") => FileKind::Symlink,
+            // A submodule is a folder.
+            Some(b"160000") => continue,
+            _ => FileKind::Regular,
+        };
+        let path = root.join(path_from_bytes(name));
+        if is_listed_file(&path, kind) {
+            files.push((path, kind));
+        }
+    }
+    for name in records(&untracked) {
+        let path = root.join(path_from_bytes(name));
+        let Some(kind) = path_kind(&path) else {
+            continue;
+        };
+        if is_listed_file(&path, kind) {
+            files.push((path, kind));
+        }
+    }
+    Some(files)
 }
 
 /// Lists the files under the git root of `current`, or under `current` outside a repository.
+/// Runs on the worker thread.
 fn scan_workspace(current: PathBuf, hidden: bool) -> Listing {
     let root = git_at(&current)
         .args(["rev-parse", "--show-toplevel"])
@@ -195,32 +341,7 @@ fn scan_workspace(current: PathBuf, hidden: bool) -> Listing {
         .filter(|output| output.status.success())
         .map(|output| path_from_bytes(output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout)))
         .unwrap_or(current);
-    if let Ok(output) = git_at(&root)
-        .args([
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "-z",
-        ])
-        .output()
-        && output.status.success()
-    {
-        let files = output
-            .stdout
-            .split(|&byte| byte == 0)
-            .filter(|path| !path.is_empty())
-            .filter_map(|path| {
-                let path = root.join(path_from_bytes(path));
-                // Keep only entries that resolve to a file, as `Path::is_file` would.
-                let kind = path_kind(&path)?;
-                match kind {
-                    FileKind::Directory => None,
-                    FileKind::Symlink => path.is_file().then_some((path, kind)),
-                    _ => Some((path, kind)),
-                }
-            })
-            .collect();
+    if let Some(files) = git_files(&root) {
         return (root, files, false);
     }
     let started = Instant::now();

@@ -78,15 +78,24 @@ pub fn each_line_break(
 ) {
     let mut chars = chars.peekable();
     while let Some(ch) = chars.next() {
-        let kind = match ch {
-            '\n' => LineBreak::Lf,
-            '\r' if chars.next_if_eq(&'\n').is_some() => LineBreak::Crlf,
-            '\r' => LineBreak::LoneCr,
-            _ => continue,
-        };
-        if !visit(kind) {
+        if let Some(kind) = line_break_starting_at(ch, &mut chars)
+            && !visit(kind)
+        {
             return;
         }
+    }
+}
+
+/// Classifies `ch` as a line break when it is one, consuming the LF of a CRLF from `chars`.
+fn line_break_starting_at(
+    ch: char,
+    chars: &mut std::iter::Peekable<impl Iterator<Item = char>>,
+) -> Option<LineBreak> {
+    match ch {
+        '\n' => Some(LineBreak::Lf),
+        '\r' if chars.next_if_eq(&'\n').is_some() => Some(LineBreak::Crlf),
+        '\r' => Some(LineBreak::LoneCr),
+        _ => None,
     }
 }
 
@@ -95,13 +104,10 @@ pub fn with_line_breaks(text: &str, eol: &str) -> String {
     let mut output = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
-        match ch {
-            '\r' => {
-                chars.next_if_eq(&'\n');
-                output.push_str(eol);
-            }
-            '\n' => output.push_str(eol),
-            _ => output.push(ch),
+        if line_break_starting_at(ch, &mut chars).is_some() {
+            output.push_str(eol);
+        } else {
+            output.push(ch);
         }
     }
     output
@@ -141,7 +147,9 @@ pub fn contains_lone_cr_str(text: &str) -> bool {
 /// Scans chunk by chunk, so a CR at the end of one chunk is checked against the start of the next.
 pub fn contains_lone_cr(text: &Rope) -> bool {
     let mut pending_cr = false;
-    text.chunks().any(|chunk| scan_lone_cr(chunk, &mut pending_cr)) || pending_cr
+    text.chunks()
+        .any(|chunk| scan_lone_cr(chunk, &mut pending_cr))
+        || pending_cr
 }
 
 /// Whether char index `offset` lies between the CR and LF of a CRLF pair.
@@ -520,7 +528,10 @@ mod tests {
     fn parse_location_takes_only_numeric_suffixes() {
         assert_eq!(parse_location("main.go"), ("main.go", None, None));
         assert_eq!(parse_location("main.go:34"), ("main.go", Some(34), None));
-        assert_eq!(parse_location("main.go:34:3"), ("main.go", Some(34), Some(3)));
+        assert_eq!(
+            parse_location("main.go:34:3"),
+            ("main.go", Some(34), Some(3))
+        );
         assert_eq!(parse_location("weird:name"), ("weird:name", None, None));
         assert_eq!(parse_location("a.rs:0"), ("a.rs:0", None, None));
         assert_eq!(parse_location("a.rs:x:3"), ("a.rs:x", Some(3), None));
@@ -537,7 +548,10 @@ mod tests {
     #[test]
     fn parse_location_keeps_windows_drive_letters() {
         assert_eq!(parse_location(r"C:\src\a.rs"), (r"C:\src\a.rs", None, None));
-        assert_eq!(parse_location(r"C:\src\a.rs:9"), (r"C:\src\a.rs", Some(9), None));
+        assert_eq!(
+            parse_location(r"C:\src\a.rs:9"),
+            (r"C:\src\a.rs", Some(9), None)
+        );
         assert_eq!(
             parse_location(r"C:\src\a.rs:9:2"),
             (r"C:\src\a.rs", Some(9), Some(2))
@@ -559,7 +573,10 @@ mod tests {
     /// `chunky_rope` for long text, checking that the rope really has several chunks.
     fn long_rope(text: &str) -> Rope {
         let rope = chunky_rope(text);
-        assert!(rope.chunks().count() > 2, "test rope must span several chunks");
+        assert!(
+            rope.chunks().count() > 2,
+            "test rope must span several chunks"
+        );
         rope
     }
 
@@ -582,11 +599,32 @@ mod tests {
         assert_eq!(len, text.chars().count());
         for index in 0..=len {
             let next = expected.iter().copied().find(|&b| b > index).unwrap_or(len);
-            let prev = expected.iter().copied().filter(|&b| b < index).last().unwrap_or(0);
-            let ceil = expected.iter().copied().find(|&b| b >= index).unwrap_or(len);
-            assert_eq!(next_grapheme_boundary(slice, index), next, "next at {index}");
-            assert_eq!(prev_grapheme_boundary(slice, index), prev, "prev at {index}");
-            assert_eq!(ceil_grapheme_boundary(slice, index), ceil, "ceil at {index}");
+            let prev = expected
+                .iter()
+                .rev()
+                .copied()
+                .find(|&b| b < index)
+                .unwrap_or(0);
+            let ceil = expected
+                .iter()
+                .copied()
+                .find(|&b| b >= index)
+                .unwrap_or(len);
+            assert_eq!(
+                next_grapheme_boundary(slice, index),
+                next,
+                "next at {index}"
+            );
+            assert_eq!(
+                prev_grapheme_boundary(slice, index),
+                prev,
+                "prev at {index}"
+            );
+            assert_eq!(
+                ceil_grapheme_boundary(slice, index),
+                ceil,
+                "ceil at {index}"
+            );
             assert_eq!(
                 ceil_grapheme_boundary(slice, index) == index,
                 expected.contains(&index),
@@ -611,7 +649,11 @@ mod tests {
     fn boundaries_inside_a_subslice_are_relative_to_that_slice() {
         let text = SAMPLE.repeat(100);
         let rope = long_rope(&text);
-        let sub: String = text.chars().skip(5).take(text.chars().count() - 9).collect();
+        let sub: String = text
+            .chars()
+            .skip(5)
+            .take(text.chars().count() - 9)
+            .collect();
         check_all_positions(rope.slice(5..rope.len_chars() - 4), &sub);
     }
 
@@ -644,10 +686,7 @@ mod tests {
     #[test]
     fn line_content_len_strips_only_the_terminator() {
         let rope = Rope::from_str("a\r\nb\nc\r\r\nlone\r");
-        let lens: Vec<_> = rope
-            .lines()
-            .map(|line| line_content_len(line))
-            .collect();
+        let lens: Vec<_> = rope.lines().map(|line| line_content_len(line)).collect();
         assert_eq!(lens, [1, 1, 2, 5]);
         assert_eq!(line_content_end(&rope, 2), 7);
     }
@@ -761,7 +800,12 @@ mod tests {
         });
         assert_eq!(
             kinds,
-            [LineBreak::Crlf, LineBreak::Lf, LineBreak::LoneCr, LineBreak::LoneCr]
+            [
+                LineBreak::Crlf,
+                LineBreak::Lf,
+                LineBreak::LoneCr,
+                LineBreak::LoneCr
+            ]
         );
         assert_eq!(with_line_breaks("a\r\nb\rc\n", "\n"), "a\nb\nc\n");
         assert_eq!(with_line_breaks("a\nb", "\r\n"), "a\r\nb");

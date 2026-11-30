@@ -142,11 +142,7 @@ impl App {
             items.push(Item {
                 kind: None,
                 preview: Some(Preview::Path(target.path.clone())),
-                label: format!(
-                    "{shown}:{}: {}",
-                    target.position.line + 1,
-                    line_text.trim()
-                ),
+                label: format!("{shown}:{}: {}", target.position.line + 1, line_text.trim()),
                 detail: None,
                 action: Box::new(move |app: &mut App| app.jump_to_definition(&target)),
             });
@@ -155,7 +151,11 @@ impl App {
     }
 
     /// Lists code actions. Picking one applies its edit and runs its command.
-    pub(super) fn code_action_menu(&mut self, actions: Vec<CodeActionOrCommand>, encoding: Encoding) {
+    pub(super) fn code_action_menu(
+        &mut self,
+        actions: Vec<CodeActionOrCommand>,
+        encoding: Encoding,
+    ) {
         let items = actions
             .into_iter()
             .map(|action| {

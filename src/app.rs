@@ -11,6 +11,7 @@ use crate::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
@@ -30,22 +31,21 @@ mod mouse;
 mod notice;
 mod objects;
 pub use notice::{Notice, NoticeLevel};
-pub(crate) mod shell;
 mod external;
 mod save;
+pub(crate) mod shell;
 mod worker;
 use document::Document;
+use mouse::{Click, MouseSelection};
 use save::PendingSave;
 pub(crate) use save::SaveRequest;
 use shell::ShellOptions;
-use mouse::{Click, MouseSelection};
 mod panes;
 mod popup;
-pub(crate) use files::resolve_path;
-use files::workspace_files;
-pub use panes::{Hit, HitTarget, PaneRender};
 use crate::popup::GotoTarget;
 pub use crate::popup::{Body, Confirm, Doc, Item, Keys, List, Popup, Preview, Prompt, PromptKind};
+pub(crate) use files::resolve_path;
+pub use panes::{Hit, HitTarget, PaneRender};
 
 pub struct App {
     documents: Vec<Document>,
@@ -82,6 +82,9 @@ pub struct App {
     /// The encoding of a reopen that waits for the confirm dialog.
     pending_encoding: Option<TextEncoding>,
     grep: grep::Grep,
+    workspace: files::Workspace,
+    /// File previews of the popups. Behind a cell because rendering reads them through `&self`.
+    previews: RefCell<popup::FilePreviews>,
     notices: VecDeque<Notice>,
     notices_hidden: bool,
     /// Languages that already got the missing-grammar notice this session.
@@ -228,6 +231,8 @@ impl App {
             pending_save: None,
             pending_encoding: None,
             grep: grep::Grep::default(),
+            workspace: files::Workspace::default(),
+            previews: RefCell::default(),
             notices: VecDeque::new(),
             notices_hidden: false,
             grammar_hints: BTreeSet::new(),
@@ -242,7 +247,10 @@ impl App {
             app.notify(level, text);
         }
         if let Some(error) = app.config.theme_error.take() {
-            app.notify(NoticeLevel::Error, format!("Theme: {error}. Using the default theme."));
+            app.notify(
+                NoticeLevel::Error,
+                format!("Theme: {error}. Using the default theme."),
+            );
         }
         if let Some(input) = input {
             app.add_document(Buffer::from_input(&input));
@@ -262,12 +270,10 @@ impl App {
     /// Puts the cursor of each startup file at its 1-based line and column.
     pub fn place_cursors(&mut self, positions: &[(PathBuf, usize, usize)]) {
         for (path, line, column) in positions {
-            if let Some(document) = self
-                .documents
-                .iter_mut()
-                .find(|document| document.buffer.path.as_deref() == Some(path.as_path()))
-            {
-                document.buffer.move_to_position(*line, *column);
+            if let Some(index) = self.document_index(path) {
+                self.documents[index]
+                    .buffer
+                    .move_to_position(*line, *column);
             }
         }
         self.focus_cursor();
@@ -294,11 +300,7 @@ impl App {
 
     fn open(&mut self, path: &Path) -> Result<(), String> {
         let path = resolve_path(path)?;
-        if let Some(index) = self
-            .documents
-            .iter()
-            .position(|document| document.buffer.path.as_ref() == Some(&path))
-        {
+        if let Some(index) = self.document_index(&path) {
             self.select_document(index);
             return Ok(());
         }
@@ -308,10 +310,12 @@ impl App {
                 Ok(())
             }
             // One encoding picker at a time. A second such file at startup is reported instead.
-            Err(error) if crate::buffer::is_not_utf8(&error) && self.popup.is_some() => Err(format!(
-                "{}: not valid UTF-8 (open it alone to choose an encoding)",
-                path.display()
-            )),
+            Err(error) if crate::buffer::is_not_utf8(&error) && self.popup.is_some() => {
+                Err(format!(
+                    "{}: not valid UTF-8 (open it alone to choose an encoding)",
+                    path.display()
+                ))
+            }
             Err(error) if crate::buffer::is_not_utf8(&error) => {
                 self.ask_encoding(path);
                 Ok(())
@@ -362,7 +366,7 @@ impl App {
             self.popup = Some(Popup::Confirm(Confirm::ReopenEncoding));
             return Ok(());
         }
-        self.reload_buffers_as(Some(index), Some(encoding))
+        self.reload_buffers(Some(index), Some(encoding))
     }
 
     fn add_document(&mut self, buffer: Buffer) {
@@ -586,20 +590,22 @@ impl App {
                 lsp::Event::Formatting(id, origin, positions, result) => {
                     self.receive_formatting(id, origin, positions, result);
                 }
-                lsp::Event::Definition(kind, origin, result) if self.at_origin(&origin) => match result {
-                    Err(error) => self.lsp_failed(error),
-                    Ok(targets) if targets.is_empty() => {
-                        self.info(format!("No {} found", kind.noun()))
-                    }
-                    Ok(mut targets) if targets.len() == 1 => {
-                        if let Err(error) = self.jump_to_definition(&targets.remove(0)) {
-                            self.error(error);
+                lsp::Event::Definition(kind, origin, result) if self.at_origin(&origin) => {
+                    match result {
+                        Err(error) => self.lsp_failed(error),
+                        Ok(targets) if targets.is_empty() => {
+                            self.info(format!("No {} found", kind.noun()))
+                        }
+                        Ok(mut targets) if targets.len() == 1 => {
+                            if let Err(error) = self.jump_to_definition(&targets.remove(0)) {
+                                self.error(error);
+                            }
+                        }
+                        Ok(targets) => {
+                            self.definitions_menu(kind, targets);
                         }
                     }
-                    Ok(targets) => {
-                        self.definitions_menu(kind, targets);
-                    }
-                },
+                }
                 lsp::Event::Symbols(path, result) if self.buffer().path.as_ref() == Some(&path) => {
                     if let Some(Popup::List(List {
                         body: Body::Finder(crate::popup::Finder { symbols, .. }),
@@ -618,21 +624,15 @@ impl App {
                         }
                     }
                 }
-                lsp::Event::Hover(origin, result) if self.at_origin(&origin) => match result {
-                    Err(error) => self.lsp_failed(error),
-                    Ok(Some(text)) if !text.trim().is_empty() => {
-                        self.popup = Some(Popup::Doc(Doc {
-                            title: "Hover",
-                            text,
-                            anchor: crate::popup::Anchor::Cursor,
-                            markdown: true,
-                            dismiss: crate::popup::Dismiss::Passthrough,
-                        }));
-                    }
-                    Ok(_) => self.info("No hover information"),
-                },
+                lsp::Event::Hover(origin, result) if self.at_origin(&origin) => {
+                    self.show_lsp_card("Hover", result, "No hover information");
+                }
+                lsp::Event::SignatureHelp(origin, result) if self.at_origin(&origin) => {
+                    self.show_lsp_card("Signature", result, "No signature help");
+                }
                 lsp::Event::Rename(encoding, result) => {
-                    if let Err(error) = result.and_then(|changes| self.apply_changes(changes, encoding))
+                    if let Err(error) =
+                        result.and_then(|changes| self.apply_changes(changes, encoding))
                     {
                         self.error(format!("Rename: {error}"));
                     }
@@ -653,7 +653,7 @@ impl App {
                 },
                 lsp::Event::ResolvedAction(encoding, result) => {
                     if let Err(error) =
-                        result.and_then(|action| self.apply_code_action(action, encoding))
+                        result.and_then(|action| self.apply_code_action(*action, encoding))
                     {
                         self.error(error);
                     }
@@ -673,6 +673,7 @@ impl App {
                 lsp::Event::Definition(..)
                 | lsp::Event::Symbols(..)
                 | lsp::Event::Hover(..)
+                | lsp::Event::SignatureHelp(..)
                 | lsp::Event::DiagnosticsChanged
                 | lsp::Event::Progress => {}
             }
@@ -683,6 +684,28 @@ impl App {
     /// Shows a failed language server request. Every LSP failure uses the `LSP:` prefix.
     fn lsp_failed(&mut self, error: impl std::fmt::Display) {
         self.error(format!("LSP: {error}"));
+    }
+
+    /// Shows an LSP answer, such as hover or signature help, in a card at the cursor.
+    fn show_lsp_card(
+        &mut self,
+        title: &'static str,
+        result: Result<Option<String>, String>,
+        empty: &str,
+    ) {
+        match result {
+            Err(error) => self.lsp_failed(error),
+            Ok(Some(text)) if !text.trim().is_empty() => {
+                self.popup = Some(Popup::Doc(Doc {
+                    title,
+                    text,
+                    anchor: crate::popup::Anchor::Cursor,
+                    markdown: true,
+                    dismiss: crate::popup::Dismiss::Passthrough,
+                }));
+            }
+            Ok(_) => self.info(empty),
+        }
     }
 
     fn at_origin(&self, origin: &lsp::Origin) -> bool {
@@ -743,7 +766,15 @@ impl App {
         // character, such as Esc, cancels it.
         if let Some(input) = self.pending_char.take() {
             self.popup = None;
-            match text_input_char(&event) {
+            // ctrl+char counts as the character too, so `ctrl+k ctrl+i ctrl+w` selects a word
+            // without releasing ctrl. The case is kept, so ctrl+shift+b is still `B`.
+            let ctrl_char = match event.code {
+                KeyCode::Char(ch) if event.modifiers.contains(KeyModifiers::CONTROL) => {
+                    Some(ch).filter(|ch| !ch.is_control())
+                }
+                _ => None,
+            };
+            match text_input_char(&event).or(ctrl_char) {
                 Some(ch) => {
                     if let Err(error) = self.finish_char_input(input, ch) {
                         self.error(error);
@@ -968,7 +999,6 @@ impl App {
                 syntax.update(&change, document.buffer.text());
             }
             document.git.shift(&change, document.buffer.text());
-            document.last_change = document.last_change.map(|offset| change.map_offset(offset));
             let id = document.id;
             document.last_change = Some(document.buffer.selections()[0].head);
             self.modified.retain(|&other| other != id);
@@ -1136,7 +1166,7 @@ impl App {
     }
 
     fn goto_workspace(&mut self) -> Result<(PathBuf, Vec<GotoTarget>), String> {
-        let (root, files, truncated) = workspace_files(self.finder_hidden)?;
+        let (root, files, truncated) = self.workspace.listing(self.finder_hidden)?;
         if truncated {
             self.warning(format!(
                 "Workspace listing truncated at {} files",
@@ -1169,7 +1199,11 @@ impl App {
             .map(Path::to_path_buf)
             .map_or_else(std::env::current_dir, Ok)
             .map_err(|error| error.to_string())?;
-        let title = if save { "Save file as" } else { "File explorer" };
+        let title = if save {
+            "Save file as"
+        } else {
+            "File explorer"
+        };
         self.menu(List::new(
             title,
             Body::Explorer(crate::popup::Explorer::new(root, save)),
@@ -1192,27 +1226,82 @@ impl App {
             Confirm::Quit => self.quit = true,
             Confirm::CloseBuffer => self.close_buffer()?,
             Confirm::CloseAll => commands::file::close_all_buffers(self)?,
-            Confirm::Reload => self.reload_buffers(Some(self.active_document()))?,
-            Confirm::ReloadAll => self.reload_buffers(None)?,
+            Confirm::Reload => self.reload_buffers(Some(self.active_document()), None)?,
+            Confirm::ReloadAll => self.reload_buffers(None, None)?,
             Confirm::ReopenEncoding => {
                 let encoding = self.pending_encoding.take();
-                self.reload_buffers_as(Some(self.active_document()), encoding)?;
+                self.reload_buffers(Some(self.active_document()), encoding)?;
             }
             Confirm::Overwrite(request) => self.overwrite_file(request)?,
         }
         Ok(())
     }
 
-    fn reload_buffers(&mut self, target: Option<usize>) -> Result<(), String> {
-        self.reload_buffers_as(target, None)
-    }
-
-    /// Reloads buffers from disk. Each keeps its encoding unless `encoding` is given.
-    fn reload_buffers_as(
+    /// Reloads buffers from disk: those that `target` selects, or all when `None`. Each keeps
+    /// its encoding unless `encoding` is given.
+    fn reload_buffers(
         &mut self,
         target: Option<usize>,
         encoding: Option<TextEncoding>,
     ) -> Result<(), String> {
+        let reloaded = self.read_buffers_from_disk(target, encoding)?;
+        let message = match reloaded.len() {
+            0 => "No file buffers to reload".into(),
+            1 => "Reloaded 1 buffer".into(),
+            count => format!("Reloaded {count} buffers"),
+        };
+        self.info(message);
+        self.apply_reloads(reloaded);
+        Ok(())
+    }
+
+    /// Brings each document up to date with its freshly read buffer. When the encoding is the
+    /// same, the text is adopted in place: undo history, cursors and views stay, and the language
+    /// server gets a change instead of a close and open. Otherwise the document is replaced.
+    fn apply_reloads(&mut self, reloaded: Vec<(usize, Buffer)>) {
+        let limit = self.config.settings.editor.undo_limit;
+        let mut replaced = Vec::new();
+        // The selections of each replaced document, which start over at 0 otherwise.
+        let mut kept = Vec::new();
+        for (index, fresh) in reloaded {
+            if fresh.encoding() != self.documents[index].buffer.encoding() {
+                kept.push((index, self.documents[index].buffer.selections().to_vec()));
+                replaced.push((index, fresh));
+                continue;
+            }
+            let id = self.documents[index].id;
+            self.discard_pending_save(id);
+            let mut fresh = Some(fresh);
+            self.edit_document(index, |buffer, _| {
+                fresh
+                    .take()
+                    .and_then(|fresh| buffer.adopt_disk_text(fresh, limit))
+            });
+            self.refresh_git(index);
+            self.update_saved_comparison(index);
+        }
+        self.replace_documents(replaced);
+        // The kept selections are clamped to the new text.
+        for (index, selections) in kept {
+            let len = self.documents[index].buffer.text().len_chars();
+            let clamped = selections
+                .into_iter()
+                .map(|selection| Selection {
+                    anchor: selection.anchor.min(len),
+                    head: selection.head.min(len),
+                })
+                .collect();
+            self.documents[index].buffer.set_selections(clamped);
+        }
+    }
+
+    /// Reads the file of each buffer that `target` selects (all when `None`). Documents are not
+    /// touched. Each keeps its encoding unless `encoding` is given.
+    fn read_buffers_from_disk(
+        &self,
+        target: Option<usize>,
+        encoding: Option<TextEncoding>,
+    ) -> Result<Vec<(usize, Buffer)>, String> {
         let mut reloaded = Vec::new();
         for (index, document) in self.documents.iter().enumerate() {
             if target.is_some_and(|target| target != index) {
@@ -1225,13 +1314,12 @@ impl App {
                 reloaded.push((index, buffer));
             }
         }
+        Ok(reloaded)
+    }
 
-        let message = match reloaded.len() {
-            0 => "No file buffers to reload".into(),
-            1 => "Reloaded 1 buffer".into(),
-            count => format!("Reloaded {count} buffers"),
-        };
-        self.info(message);
+    /// Replaces each document with its freshly read buffer. Views are dropped, so the undo
+    /// history, cursors and scroll positions of those documents are lost.
+    fn replace_documents(&mut self, reloaded: Vec<(usize, Buffer)>) {
         for (index, mut buffer) in reloaded {
             buffer.advance_version_from(&self.documents[index].buffer);
             let id = self.documents[index].id;
@@ -1254,7 +1342,6 @@ impl App {
             self.update_saved_comparison(index);
             self.attach_lsp(index);
         }
-        Ok(())
     }
 
     fn close_buffer(&mut self) -> Result<(), String> {
@@ -1328,7 +1415,9 @@ impl App {
         if !self.grammar_hints.insert(name.to_owned()) {
             return;
         }
-        self.info(format!("No grammar for {name}: lu --update-grammars {grammar}"));
+        self.info(format!(
+            "No grammar for {name}: lu --update-grammars {grammar}"
+        ));
     }
 
     pub fn autocomplete_options(&self) -> &crate::config::AutocompleteOptions {
@@ -1401,12 +1490,18 @@ mod tests {
         std::fs::write(&path, "x\n").unwrap();
         let mut app = super::App::for_tests(vec![path]);
         assert!(app.documents[0].language(&app.config.languages).is_none());
-        assert!(app.toggle_lsp().is_err(), "no language, so no server to toggle");
+        assert!(
+            app.toggle_lsp().is_err(),
+            "no language, so no server to toggle"
+        );
 
         app.set_language(Some("go".into())).unwrap();
         let (name, rule) = app.documents[0].language(&app.config.languages).unwrap();
         assert_eq!(name, "go");
-        assert!(rule.editing.indent_style.is_some(), "go's built-in settings apply");
+        assert!(
+            rule.editing.indent_style.is_some(),
+            "go's built-in settings apply"
+        );
 
         assert!(app.set_language(Some("no-such-language".into())).is_err());
         app.set_language(None).unwrap();
