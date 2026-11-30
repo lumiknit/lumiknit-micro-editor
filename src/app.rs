@@ -283,6 +283,11 @@ impl App {
         self.pane_buffer(self.panes.active)
     }
 
+    /// The terminal window or tab title for the active buffer, such as `lu - main.rs`.
+    pub fn window_title(&self) -> String {
+        format!("lu - {}", self.buffer().short_title())
+    }
+
     fn buffer_mut(&mut self) -> &mut Buffer {
         let index = self.active_document();
         if self.panes.showing_saved(self.panes.active) {
@@ -300,6 +305,17 @@ impl App {
 
     fn open(&mut self, path: &Path) -> Result<(), String> {
         let path = resolve_path(path)?;
+        if path.is_dir() {
+            // A folder cannot be a buffer. It opens the explorer rooted there instead.
+            if self.popup.is_some() {
+                return Err(format!(
+                    "{}: close the open picker first to browse this folder",
+                    path.display()
+                ));
+            }
+            self.show_explorer(path, false);
+            return Ok(());
+        }
         if let Some(index) = self.document_index(&path) {
             self.select_document(index);
             return Ok(());
@@ -1199,6 +1215,12 @@ impl App {
             .map(Path::to_path_buf)
             .map_or_else(std::env::current_dir, Ok)
             .map_err(|error| error.to_string())?;
+        self.show_explorer(root, save);
+        Ok(())
+    }
+
+    /// Shows the explorer rooted at `root`. `save` picks the save-as variant.
+    fn show_explorer(&mut self, root: PathBuf, save: bool) {
         let title = if save {
             "Save file as"
         } else {
@@ -1208,7 +1230,6 @@ impl App {
             title,
             Body::Explorer(crate::popup::Explorer::new(root, save)),
         ));
-        Ok(())
     }
 
     fn save_as(&mut self, input: &Path) -> Result<(), String> {
@@ -1464,6 +1485,18 @@ fn buffer_label(document: &Document) -> String {
 #[cfg(test)]
 mod tests {
     use super::{Clipboard, builtin};
+
+    #[test]
+    fn opening_a_folder_shows_the_explorer_rooted_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = super::App::for_tests(Vec::new());
+        app.open(dir.path()).unwrap();
+        let Some(super::Popup::List(list)) = &app.popup else {
+            panic!("expected the explorer popup");
+        };
+        assert!(matches!(&list.body, super::Body::Explorer(e) if e.root == dir.path().canonicalize().unwrap()));
+        assert!(app.documents.iter().all(|d| d.buffer.path.is_none()));
+    }
 
     #[test]
     fn pieces_are_only_returned_for_the_joined_text_they_were_copied_with() {

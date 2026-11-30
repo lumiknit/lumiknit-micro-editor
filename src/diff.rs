@@ -1,6 +1,6 @@
 use crate::edit::ChangeSet;
+use imara_diff::{Algorithm, Diff, InternedInput};
 use ropey::Rope;
-use similar::{Algorithm, DiffOp, DiffTag, capture_diff_slices};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,22 +10,60 @@ pub enum LineChange {
     Deleted,
 }
 
-/// One diff operation in line units. Owned, so line numbers can be moved after edits.
-#[derive(Clone)]
-struct Hunk {
-    tag: DiffTag,
-    old: Range<usize>,
-    new: Range<usize>,
+/// What a line hunk does to the old text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiffTag {
+    Equal,
+    Insert,
+    Delete,
+    Replace,
 }
 
-impl From<DiffOp> for Hunk {
-    fn from(op: DiffOp) -> Self {
-        Self {
-            tag: op.tag(),
-            old: op.old_range(),
-            new: op.new_range(),
+/// One diff operation in line units. Owned, so line numbers can be moved after edits.
+#[derive(Clone)]
+pub(crate) struct Hunk {
+    pub(crate) tag: DiffTag,
+    pub(crate) old: Range<usize>,
+    pub(crate) new: Range<usize>,
+}
+
+/// Line hunks from `old` to `new`, with the equal runs between the changes included so
+/// both sides are covered. Uses imara-diff's histogram algorithm, as Helix does: it gives
+/// more readable hunks than Myers.
+pub(crate) fn line_hunks(old: &str, new: &str) -> Vec<Hunk> {
+    let input = InternedInput::new(old, new);
+    let mut diff = Diff::compute(Algorithm::Histogram, &input);
+    diff.postprocess_lines(&input);
+
+    let (old_len, new_len) = (input.before.len(), input.after.len());
+    let mut hunks = Vec::new();
+    let (mut old_pos, mut new_pos) = (0, 0);
+    for hunk in diff.hunks() {
+        let old = hunk.before.start as usize..hunk.before.end as usize;
+        let new = hunk.after.start as usize..hunk.after.end as usize;
+        if old.start > old_pos {
+            hunks.push(Hunk {
+                tag: DiffTag::Equal,
+                old: old_pos..old.start,
+                new: new_pos..new.start,
+            });
         }
+        let tag = match (old.is_empty(), new.is_empty()) {
+            (true, _) => DiffTag::Insert,
+            (_, true) => DiffTag::Delete,
+            _ => DiffTag::Replace,
+        };
+        (old_pos, new_pos) = (old.end, new.end);
+        hunks.push(Hunk { tag, old, new });
     }
+    if old_pos < old_len {
+        hunks.push(Hunk {
+            tag: DiffTag::Equal,
+            old: old_pos..old_len,
+            new: new_pos..new_len,
+        });
+    }
+    hunks
 }
 
 pub struct LineDiff {
@@ -37,15 +75,9 @@ impl LineDiff {
     /// Line diff from `old` to `new`. It can be slow on large files, so it runs on the git
     /// worker thread, never on the UI thread. A missing `old` makes every line added.
     pub fn exact(old: Option<&Rope>, new: &Rope) -> Self {
-        let old_lines: Vec<_> = old
-            .into_iter()
-            .flat_map(Rope::lines)
-            .filter(|line| line.len_chars() > 0)
-            .collect();
-        let new_lines: Vec<_> = new.lines().filter(|line| line.len_chars() > 0).collect();
-        let hunks = capture_diff_slices(Algorithm::Myers, &old_lines, &new_lines);
+        let old_text = old.map(Rope::to_string).unwrap_or_default();
         Self {
-            hunks: hunks.into_iter().map(Hunk::from).collect(),
+            hunks: line_hunks(&old_text, &new.to_string()),
             lines: new.len_lines(),
         }
     }

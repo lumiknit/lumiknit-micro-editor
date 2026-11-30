@@ -232,6 +232,17 @@ impl Buffer {
             .map_or_else(|| "[scratch]".into(), |path| path.display().to_string())
     }
 
+    /// The name shown in the terminal title: the file name without its folders, or the same
+    /// text as `title` for a buffer without a path.
+    pub fn short_title(&self) -> String {
+        match (&self.report, &self.path) {
+            (None, Some(path)) => path
+                .file_name()
+                .map_or_else(|| self.title(), |name| name.to_string_lossy().into_owned()),
+            _ => self.title(),
+        }
+    }
+
     /// Path used to detect the language. A report uses its virtual file name.
     pub fn language_path(&self) -> Option<&Path> {
         match &self.report {

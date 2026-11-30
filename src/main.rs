@@ -118,17 +118,31 @@ fn main() -> ExitCode {
     }
 }
 
+/// Sets the terminal title with an OSC 2 sequence. Control characters are dropped so a file
+/// name cannot end the sequence early.
+fn set_window_title(out: &mut impl Write, title: &str) -> io::Result<()> {
+    let title: String = title.chars().filter(|c| !c.is_control()).collect();
+    write!(out, "\x1b]2;{title}\x07")?;
+    out.flush()
+}
+
 fn run(mut app: App) -> Result<(), cli::Error> {
     let mouse_supported = terminal_supports_mouse();
     let mut terminal = Terminal::enter()?;
     let mut output = io::stdout().lock();
     let mut renderer = ui::Renderer::default();
     let mut needs_draw = true;
+    let mut shown_title = String::new();
     while !app.quit {
         poll_background(&mut app);
         terminal.update_mouse(&mut output, app.mouse_enabled(mouse_supported))?;
         if needs_draw {
             renderer.draw(&mut output, &mut app)?;
+            let title = app.window_title();
+            if title != shown_title {
+                set_window_title(&mut output, &title)?;
+                shown_title = title;
+            }
             needs_draw = false;
         }
         if wait_for_input(&mut app, &renderer)? {

@@ -103,22 +103,11 @@ fn special_kind(_: fs::FileType) -> Option<FileKind> {
     None
 }
 
-#[cfg(unix)]
-fn is_executable(metadata: &fs::Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    metadata.permissions().mode() & 0o111 != 0
-}
-
-#[cfg(not(unix))]
-fn is_executable(_: &fs::Metadata) -> bool {
-    false
-}
-
 /// Classifies a path without following symlinks. `None` if it cannot be stat'ed.
 pub(crate) fn path_kind(path: &Path) -> Option<FileKind> {
     let metadata = fs::symlink_metadata(path).ok()?;
     Some(FileKind::from_type(metadata.file_type(), || {
-        is_executable(&metadata)
+        crate::paths::has_execute_bits(&metadata)
     }))
 }
 
@@ -128,7 +117,7 @@ pub(crate) fn entry_kind(entry: &fs::DirEntry) -> Option<FileKind> {
     Some(FileKind::from_type(file_type, || {
         entry
             .metadata()
-            .is_ok_and(|metadata| is_executable(&metadata))
+            .is_ok_and(|metadata| crate::paths::has_execute_bits(&metadata))
     }))
 }
 

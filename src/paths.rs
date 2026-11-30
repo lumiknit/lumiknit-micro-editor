@@ -1,4 +1,4 @@
-use std::{env, ffi::OsString, path::PathBuf};
+use std::{env, ffi::OsString, fs, path::PathBuf};
 
 /// The app home directory. `LU_HOME` wins, then `$HOME/.lu`, then `%USERPROFILE%\.lu` on
 /// Windows. Without any of them there is no home, and the user must set `LU_HOME`.
@@ -61,5 +61,20 @@ mod tests {
         );
         let error = resolve_home(None, None, None).unwrap_err();
         assert!(error.contains("LU_HOME"), "{error}");
+    }
+}
+
+/// Whether any execute bit is set. Off unix there are no such bits, so this is `false`
+/// there, and callers decide executability some other way (such as `PATHEXT`).
+pub fn has_execute_bits(metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        false
     }
 }

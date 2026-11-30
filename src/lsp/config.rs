@@ -231,17 +231,11 @@ fn executable_at(path: PathBuf) -> Option<PathBuf> {
     None
 }
 
+/// Whether `path` names a runnable file. Symlinks are followed, since a command on `PATH` is
+/// often a link. Off unix the execute bits do not exist, so a plain file is enough there.
 fn is_executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|metadata| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-        }
-        #[cfg(not(unix))]
-        {
-            metadata.is_file()
-        }
+        metadata.is_file() && (!cfg!(unix) || crate::paths::has_execute_bits(&metadata))
     })
 }
 

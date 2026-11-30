@@ -200,19 +200,12 @@ pub(super) fn external_edit(
 ) -> Vec<(std::ops::Range<usize>, String)> {
     let before = buffer.text();
     let formatted = ropey::Rope::from_str(&buffer.normalize_newlines(output));
-    let before_lines: Vec<_> = before.lines().collect();
-    let after_lines: Vec<_> = formatted.lines().collect();
-    let ops = similar::capture_diff_slices_deadline(
-        similar::Algorithm::Myers,
-        &before_lines,
-        &after_lines,
-        Some(std::time::Instant::now() + std::time::Duration::from_millis(25)),
-    );
+    let ops = crate::diff::line_hunks(&before.to_string(), &formatted.to_string());
     ops.into_iter()
-        .filter(|op| op.tag() != similar::DiffTag::Equal)
+        .filter(|op| op.tag != crate::diff::DiffTag::Equal)
         .map(|op| {
-            let old = op.old_range();
-            let new = op.new_range();
+            let old = op.old;
+            let new = op.new;
             (
                 before.line_to_char(old.start)..before.line_to_char(old.end),
                 formatted
