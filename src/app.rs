@@ -1494,7 +1494,9 @@ mod tests {
         let Some(super::Popup::List(list)) = &app.popup else {
             panic!("expected the explorer popup");
         };
-        assert!(matches!(&list.body, super::Body::Explorer(e) if e.root == dir.path().canonicalize().unwrap()));
+        assert!(
+            matches!(&list.body, super::Body::Explorer(e) if e.root == dir.path().canonicalize().unwrap())
+        );
         assert!(app.documents.iter().all(|d| d.buffer.path.is_none()));
     }
 

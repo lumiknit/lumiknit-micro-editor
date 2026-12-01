@@ -4,8 +4,18 @@
 
 use super::{Explorer, Finder, LineInput, Outcome, input::run_keys};
 use crate::app::{App, Completion, commands::Cmd, files::FileKind};
+use crate::theme::TextStyle;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::{cell::RefCell, path::PathBuf, rc::Rc, time::SystemTime};
+use std::{
+    cell::{OnceCell, RefCell},
+    ops::Range,
+    path::PathBuf,
+    rc::Rc,
+    time::SystemTime,
+};
+
+/// The styled runs of each source line of a preview: char ranges within the line.
+pub type LineStyles = Vec<Vec<(Range<usize>, TextStyle)>>;
 
 /// The action of one choice row. It runs with the whole app, so it can open other popups.
 pub type Action = Box<dyn Fn(&mut App) -> Result<(), String>>;
@@ -47,6 +57,9 @@ pub struct PreviewText {
     /// Lines in `text`.
     pub lines: usize,
     pub requested: Option<usize>,
+    /// Tree-sitter styles of the lines, computed once when the text is first shown. Empty
+    /// when the text is not highlighted. The text owns them, so closing the popup drops them.
+    pub styles: OnceCell<LineStyles>,
 }
 
 impl PreviewText {
@@ -57,6 +70,7 @@ impl PreviewText {
             text,
             first_line,
             requested,
+            styles: OnceCell::new(),
         }
     }
 
@@ -123,6 +137,9 @@ pub struct Row {
     pub shortcut: Option<String>,
     pub path: Option<PathBuf>,
     pub kind: Option<FileKind>,
+    /// Bytes at the start of `text` that name the location, such as `path:line:` of a grep
+    /// hit. They are drawn with the `ui.popup.location` style. Zero means none.
+    pub location: usize,
 }
 
 impl Row {
@@ -134,6 +151,7 @@ impl Row {
             shortcut,
             path: None,
             kind,
+            location: 0,
         }
     }
 }

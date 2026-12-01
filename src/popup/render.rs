@@ -4,15 +4,16 @@
 //! finder that fills the screen.
 
 use super::{
-    Anchor, Confirm, Doc, Keys, LineInput, Row as ListRow, TAB_WIDTH, input::View,
-    list::PreviewText,
+    Anchor, Confirm, Doc, Keys, LineInput, Row as ListRow, TAB_WIDTH,
+    input::View,
+    list::{LineStyles, PreviewText},
 };
 use crate::{
     app::{Completion, files::FileKind},
     search::Search,
     text::cell_width,
     textutil::display_width,
-    theme::Theme,
+    theme::{TextStyle, Theme},
     ui::{
         Rect, ScrollPosition,
         screen::{Row, Style},
@@ -66,6 +67,22 @@ fn hint_style(theme: &Theme) -> Style {
     theme.style_or("ui.popup.hint", Style::Dim)
 }
 
+/// Paints a row text of `width` cells whose first `location` bytes get `location_style`. The
+/// rest gets `style`. `fill` pads to its width, so the location takes only its own cells.
+fn paint_location(
+    row: &mut Row,
+    text: &str,
+    location: usize,
+    width: usize,
+    location_style: Style,
+    style: Style,
+) {
+    let (head, rest) = text.split_at(location);
+    let head_cells = display_width(head, TAB_WIDTH).min(width);
+    let used = row.fill(head, head_cells, location_style);
+    row.fill(rest, width.saturating_sub(used), style);
+}
+
 /// A top or bottom edge of a box: `left`, a rule filling `width` cells, then `right`.
 pub fn edge_row(left: char, right: char, width: usize, style: Style) -> OverlayRow {
     let mut paint = Row::default();
@@ -90,6 +107,10 @@ pub struct Line {
     pub hint: bool,
     /// The list item this row shows.
     pub item: Option<usize>,
+    /// Bytes at the start of `text` drawn with the `location_scope` style. Zero for none.
+    pub location: usize,
+    /// The theme scope of the location. `None` means `ui.popup.location`.
+    pub location_scope: Option<&'static str>,
     /// The row is a text input. It holds the text cursor and the selection, and `text` is
     /// not used.
     pub input: Option<InputLine>,
@@ -106,8 +127,21 @@ pub struct InputLine {
 /// row of the target line, drawn like a selected row.
 pub struct Preview {
     pub width: usize,
-    pub lines: Vec<String>,
+    pub lines: Vec<PreviewRow>,
+    /// The styled runs of each row, parallel to `lines`.
+    pub runs: Vec<Vec<(Range<usize>, TextStyle)>>,
     pub highlight: Option<usize>,
+}
+
+/// One drawn row of a preview: its text, and where it starts in its source line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewRow {
+    pub text: String,
+    /// Index of the source line in the preview text.
+    pub source: usize,
+    /// Char offset of the row's first char within the source line. Wrapped rows continue
+    /// the line, so this is not zero for them.
+    pub start: usize,
 }
 
 /// Where and how to draw one popup.
@@ -188,6 +222,27 @@ pub fn frame(spec: Frame) -> Overlay {
                 list_width,
                 style,
             )),
+            None if line.location != 0 && line.shortcut.is_none() => {
+                // The location of a grep hit gets its own style, and the rest of the row
+                // keeps the row style. A selected row keeps its reverse video.
+                let scope = line.location_scope.unwrap_or("ui.popup.location");
+                let location_style = match theme.style(scope) {
+                    Some(location) if line.selected => {
+                        Style::Themed(location.overlay(TextStyle::reversed()))
+                    }
+                    Some(location) => Style::Themed(location),
+                    None => style,
+                };
+                paint_location(
+                    &mut row,
+                    &line.text,
+                    line.location,
+                    list_width,
+                    location_style,
+                    style,
+                );
+                None
+            }
             None => {
                 row.fill_aligned(&line.text, line.shortcut.as_deref(), list_width, style);
                 None
@@ -195,16 +250,19 @@ pub fn frame(spec: Frame) -> Overlay {
         };
         if let Some(pane) = preview_pane {
             row.push("│ ", 2, Style::Dim);
-            let style = if pane.highlight == Some(index) {
+            let reverse = pane.highlight == Some(index);
+            let base = if reverse {
                 Style::Reverse
             } else {
                 Style::Plain
             };
-            row.fill(
-                pane.lines.get(index).map_or("", String::as_str),
-                preview_width.saturating_sub(2),
-                style,
-            );
+            let width = preview_width.saturating_sub(2);
+            match (pane.lines.get(index), pane.runs.get(index)) {
+                (Some(line), Some(runs)) => {
+                    paint_runs(&mut row, &line.text, runs, width, base, reverse);
+                }
+                _ => row.spaces(width, base),
+            }
         }
         if framed {
             row.push("│", 1, Style::Plain);
@@ -387,9 +445,18 @@ pub fn list_overlay(editor: Rect, theme: &Theme, view: &ListView) -> Option<Over
             ),
             None => (Vec::new(), None),
         };
+        let styles = view
+            .preview
+            .as_ref()
+            .and_then(|pane| pane.text.styles.get());
+        let runs = lines
+            .iter()
+            .map(|line| styles.map_or_else(Vec::new, |styles| row_runs(styles, line)))
+            .collect();
         Preview {
             width: geo.preview_width,
             lines,
+            runs,
             highlight,
         }
     });
@@ -405,6 +472,13 @@ pub fn list_overlay(editor: Rect, theme: &Theme, view: &ListView) -> Option<Over
             hint: false,
             // Clicks name the row's position, which is what `List::click` takes.
             item: Some(index),
+            // The row text has a leading space, so the location starts one byte later.
+            location: if row.location == 0 {
+                0
+            } else {
+                row.location + 1
+            },
+            location_scope: None,
             input: None,
         });
     }
@@ -542,6 +616,24 @@ fn simple_box(
     })
 }
 
+/// One key hint row, `key  description`. The key gets the `ui.popup.key` style and the
+/// description the row's normal color.
+fn key_line(hint: &str) -> Line {
+    let text = format!(" {hint}");
+    match hint.split_once("  ") {
+        Some((key, _)) => Line {
+            text,
+            location: key.len() + 1,
+            location_scope: Some("ui.popup.key"),
+            ..Line::default()
+        },
+        None => Line {
+            text,
+            ..Line::default()
+        },
+    }
+}
+
 /// Keys hint box for a pending prefix, in the top-right corner.
 pub fn keys_overlay(editor: Rect, theme: &Theme, keys: &Keys) -> Option<Overlay> {
     if editor.height == 0 {
@@ -558,16 +650,8 @@ pub fn keys_overlay(editor: Rect, theme: &Theme, keys: &Keys) -> Option<Overlay>
     let geo = geometry(editor, Some(corner), false);
     let mut lines = Vec::new();
     push_title(&mut lines, &geo, &keys.title);
-    lines.extend(keys.hints.iter().map(|hint| Line {
-        text: format!(" {hint}"),
-        hint: true,
-        ..Line::default()
-    }));
-    lines.push(Line {
-        text: " Esc  Cancel".into(),
-        hint: true,
-        ..Line::default()
-    });
+    lines.extend(keys.hints.iter().map(|hint| key_line(hint)));
+    lines.push(key_line("Esc  Cancel"));
     let y = corner_y(&geo, lines.len());
     Some(simple_box(editor, theme, &geo, y, &keys.title, lines, None))
 }
@@ -905,17 +989,17 @@ pub fn preview_rows(
     width: usize,
     height: usize,
     wrap: bool,
-) -> (Vec<String>, Option<usize>) {
+) -> (Vec<PreviewRow>, Option<usize>) {
     if width == 0 || height == 0 {
         return (Vec::new(), None);
     }
     let target_index = target
         .and_then(|line| line.checked_sub(text.first_line))
         .filter(|index| *index < text.lines);
-    let mut rows: Vec<String> = Vec::new();
+    let mut rows: Vec<PreviewRow> = Vec::new();
     let mut target_row = None;
-    for (index, source) in text.text.lines().enumerate() {
-        if Some(index) == target_index {
+    for (source_index, source) in text.text.lines().enumerate() {
+        if Some(source_index) == target_index {
             target_row = Some(rows.len());
         }
         // Rows past the window are never drawn, so stop once it is full. Before the target
@@ -928,18 +1012,80 @@ pub fn preview_rows(
         if wrap {
             let wrapped = wrapped_lines(source, width, usize::MAX);
             if wrapped.is_empty() {
-                rows.push(String::new());
-            } else {
-                rows.extend(wrapped);
+                rows.push(PreviewRow {
+                    text: String::new(),
+                    source: source_index,
+                    start: 0,
+                });
+            }
+            // Wrapped rows are consecutive pieces of the source line.
+            let mut start = 0;
+            for text in wrapped {
+                let next = start + text.chars().count();
+                rows.push(PreviewRow {
+                    text,
+                    source: source_index,
+                    start,
+                });
+                start = next;
             }
         } else {
-            rows.push(cut_cells(source, width));
+            rows.push(PreviewRow {
+                text: cut_cells(source, width),
+                source: source_index,
+                start: 0,
+            });
         }
     }
     let start = target_row.map_or(0, |row| list_window(row, rows.len(), height));
     let highlight = target_row.map(|row| row - start);
     let lines = rows.into_iter().skip(start).take(height).collect();
     (lines, highlight)
+}
+
+/// The styled runs of a drawn row: char ranges within the row's text, from the styles of its
+/// source line.
+pub fn row_runs(styles: &LineStyles, row: &PreviewRow) -> Vec<(Range<usize>, TextStyle)> {
+    let Some(runs) = styles.get(row.source) else {
+        return Vec::new();
+    };
+    let len = row.text.chars().count();
+    runs.iter()
+        .filter_map(|(range, style)| {
+            let start = range.start.max(row.start);
+            let end = range.end.min(row.start + len);
+            (start < end).then(|| (start - row.start..end - row.start, *style))
+        })
+        .collect()
+}
+
+/// Paints the text of a preview row: each char gets the style of its run, and the rest the
+/// `base` style. With `reverse`, the runs keep the selection's reverse video.
+pub fn paint_runs(
+    row: &mut Row,
+    text: &str,
+    runs: &[(Range<usize>, TextStyle)],
+    width: usize,
+    base: Style,
+    reverse: bool,
+) {
+    let mut column = 0;
+    let mut char_index = 0;
+    for glyph in text.graphemes(true) {
+        let cells = cell_width(glyph, column, TAB_WIDTH);
+        if column + cells > width {
+            break;
+        }
+        let style = match runs.iter().find(|(range, _)| range.contains(&char_index)) {
+            Some((_, style)) if reverse => Style::Themed(style.overlay(TextStyle::reversed())),
+            Some((_, style)) => Style::Themed(*style),
+            None => base,
+        };
+        row.glyph(glyph, cells, style, false);
+        column += cells;
+        char_index += glyph.chars().count();
+    }
+    row.spaces(width.saturating_sub(column), base);
 }
 
 /// The start of `line` that fits in `width` cells.
@@ -992,10 +1138,19 @@ pub fn wrapped_lines(text: &str, width: usize, limit: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        LineInput, Row, Style, cut_cells, input_line, list_window, paint_input, preview_rows,
-        wrapped_lines,
+        LineInput, PreviewRow, Row, Style, cut_cells, input_line, list_window, paint_input,
+        paint_location, preview_rows, row_runs, wrapped_lines,
     };
-    use crate::popup::{input::Motion, list::PreviewText};
+    use crate::popup::{
+        input::Motion,
+        list::{LineStyles, PreviewText},
+    };
+    use crate::theme::TextStyle;
+
+    /// The text of each row, for comparing rows.
+    fn texts(rows: Vec<PreviewRow>) -> Vec<String> {
+        rows.into_iter().map(|row| row.text).collect()
+    }
 
     #[test]
     fn wrapped_lines_never_starts_with_an_empty_line() {
@@ -1067,7 +1222,51 @@ mod tests {
         target: Option<usize>,
         height: usize,
     ) -> (Vec<String>, Option<usize>) {
-        preview_rows(text, target, 20, height, false)
+        let (rows, highlight) = preview_rows(text, target, 20, height, false);
+        (texts(rows), highlight)
+    }
+
+    #[test]
+    fn location_paint_keeps_the_row_width() {
+        let text = " src/a.rs:12: let x = 1;";
+        for width in [0, 5, 14, text.len(), 40] {
+            let mut row = Row::default();
+            paint_location(&mut row, text, 10, width, Style::Reverse, Style::Plain);
+            assert_eq!(row.cells, width, "width {width}");
+        }
+        // The body must still be drawn after the location, not swallowed by its padding.
+        let mut row = Row::default();
+        paint_location(&mut row, text, 10, 40, Style::Reverse, Style::Plain);
+        assert!(row.plain_text().starts_with(" src/a.rs:12: let x = 1;"));
+    }
+
+    #[test]
+    fn key_hints_style_only_the_key() {
+        let line = super::key_line("( ) b  parentheses");
+        assert_eq!(line.text, " ( ) b  parentheses");
+        // The leading space and the key `( ) b` are the location.
+        assert_eq!(&line.text[..line.location], " ( ) b");
+        assert_eq!(line.location_scope, Some("ui.popup.key"));
+        assert_eq!(super::key_line("Esc").location, 0);
+    }
+
+    #[test]
+    fn row_runs_follow_the_wrapped_pieces_of_a_line() {
+        let text = PreviewText::new("abcdef\n".into(), 1, None);
+        let (rows, _) = preview_rows(&text, None, 4, 10, true);
+        assert_eq!(texts(rows.clone()), vec!["abcd", "ef"]);
+        let styles: LineStyles = vec![vec![(2..5, TextStyle::reversed())]];
+        // The run starts in the first piece and ends in the second, which gets the rest.
+        let first: Vec<_> = row_runs(&styles, &rows[0])
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+        let second: Vec<_> = row_runs(&styles, &rows[1])
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+        assert_eq!(first, vec![2..4]);
+        assert_eq!(second, vec![0..1]);
     }
 
     #[test]
@@ -1128,14 +1327,17 @@ mod tests {
     #[test]
     fn preview_truncates_long_lines_by_default() {
         let text = PreviewText::new("abcdefghij\nxy\n".into(), 1, None);
-        assert_eq!(preview_rows(&text, None, 4, 5, false).0, vec!["abcd", "xy"]);
+        assert_eq!(
+            texts(preview_rows(&text, None, 4, 5, false).0),
+            vec!["abcd", "xy"]
+        );
     }
 
     #[test]
     fn preview_wraps_long_lines_when_asked() {
         let text = PreviewText::new("abcdefghij\nxy\n".into(), 1, None);
         assert_eq!(
-            preview_rows(&text, None, 4, 5, true).0,
+            texts(preview_rows(&text, None, 4, 5, true).0),
             vec!["abcd", "efgh", "ij", "xy"]
         );
     }
@@ -1143,12 +1345,12 @@ mod tests {
     #[test]
     fn preview_highlights_the_first_wrapped_row_of_the_target() {
         let text = PreviewText::new("abcdefgh\nXY\nZ\n".into(), 1, None);
-        let (lines, highlight) = preview_rows(&text, Some(2), 4, 10, true);
-        assert_eq!(lines, vec!["abcd", "efgh", "XY", "Z"]);
+        let (rows, highlight) = preview_rows(&text, Some(2), 4, 10, true);
+        assert_eq!(texts(rows), vec!["abcd", "efgh", "XY", "Z"]);
         assert_eq!(highlight, Some(2));
         // Truncated, the same target is one row.
-        let (lines, highlight) = preview_rows(&text, Some(2), 4, 10, false);
-        assert_eq!(lines, vec!["abcd", "XY", "Z"]);
+        let (rows, highlight) = preview_rows(&text, Some(2), 4, 10, false);
+        assert_eq!(texts(rows), vec!["abcd", "XY", "Z"]);
         assert_eq!(highlight, Some(1));
     }
 

@@ -9,9 +9,10 @@ use super::{commands, commands::Cmd, files};
 use crate::popup::{
     Answer, Body, Confirm, Finder, GotoInput, GotoTarget, Item, List, Outcome, Popup, Preview,
     Prompt, PromptKind, Row,
-    list::{PreviewKey, PreviewText, RowsKey, rank},
+    list::{LineStyles, PreviewKey, PreviewText, RowsKey, rank},
     render::{ListView, PreviewView},
 };
+use crate::syntax::{Highlight, Syntax};
 use crossterm::event::KeyEvent;
 use ropey::Rope;
 use std::{
@@ -29,6 +30,8 @@ const PREVIEW_CONTEXT: usize = 256;
 const PREVIEW_WINDOW_LIMIT: usize = 1024 * 1024;
 /// Largest read to find a target line in a file, in bytes.
 const PREVIEW_SCAN_LIMIT: u64 = 16 * 1024 * 1024;
+/// Largest preview text that is highlighted, in bytes. A larger one is drawn plain.
+const PREVIEW_HIGHLIGHT_LIMIT: usize = 256 * 1024;
 
 /// One file read for a preview: the file and the line to read around, if any.
 #[derive(Clone, PartialEq, Eq)]
@@ -126,6 +129,29 @@ fn read_job(job: &PreviewJob) -> Option<PreviewText> {
         PreviewKey::File { path, .. } => App::read_preview(path, job.line),
         PreviewKey::Buffer { .. } => None,
     }
+}
+
+/// Splits highlights over the whole text into the runs of each line, with char ranges within
+/// the line. A highlight across lines is cut at each line's end.
+fn split_lines(text: &Rope, spans: &[Highlight]) -> LineStyles {
+    let mut lines: LineStyles = vec![Vec::new(); text.len_lines()];
+    for span in spans {
+        if span.range.is_empty() || span.range.end > text.len_chars() {
+            continue;
+        }
+        let first = text.char_to_line(span.range.start);
+        let last = text.char_to_line(span.range.end - 1);
+        for line in first..=last {
+            let line_start = text.line_to_char(line);
+            let line_end = line_start + text.line(line).len_chars();
+            let start = span.range.start.max(line_start);
+            let end = span.range.end.min(line_end);
+            if start < end {
+                lines[line].push((start - line_start..end - line_start, span.style));
+            }
+        }
+    }
+    lines
 }
 
 /// The top of a file, up to `PREVIEW_LIMIT` bytes. Binary and non-UTF-8 files have no text.
@@ -397,10 +423,43 @@ impl App {
         line: Option<usize>,
     ) -> Option<Rc<PreviewText>> {
         let key = self.preview_key(preview)?;
-        if matches!(key, PreviewKey::File { .. }) {
-            return self.previews.borrow_mut().text(PreviewJob { key, line });
+        let text = if matches!(key, PreviewKey::File { .. }) {
+            self.previews.borrow_mut().text(PreviewJob {
+                key: key.clone(),
+                line,
+            })
+        } else {
+            list.cached_preview(key.clone(), line, || self.load_preview(preview, line))
+        }?;
+        // The styles belong to the text, so they are computed once per text and go with it.
+        text.styles.get_or_init(|| self.preview_styles(&key, &text));
+        Some(text)
+    }
+
+    /// The tree-sitter styles of a preview text, by the language of its file or buffer. Empty
+    /// when the language has no grammar or the text is too large to highlight.
+    fn preview_styles(&self, key: &PreviewKey, text: &PreviewText) -> LineStyles {
+        self.highlight_preview(key, text).unwrap_or_default()
+    }
+
+    fn highlight_preview(&self, key: &PreviewKey, text: &PreviewText) -> Option<LineStyles> {
+        if text.text.len() > PREVIEW_HIGHLIGHT_LIMIT {
+            return None;
         }
-        list.cached_preview(key, line, || self.load_preview(preview, line))
+        let languages = &self.config.languages;
+        let rule = match key {
+            PreviewKey::File { path, .. } => languages.identify(path)?.1,
+            PreviewKey::Buffer { index, .. } => self.documents.get(*index)?.language(languages)?.1,
+        };
+        let grammar = rule.grammar.as_deref()?;
+        let loaded = self
+            .store
+            .load(grammar, rule.highlights.as_deref())
+            .ok()??;
+        let rope = Rope::from_str(&text.text);
+        let mut syntax = Syntax::new(loaded, &rope, 0, &self.config.theme).ok()?;
+        let spans = syntax.highlights(&rope, 0..rope.len_lines())?;
+        Some(split_lines(&rope, &spans))
     }
 
     /// Reads the text of a preview: an open buffer's text, or a file's text when it is text.
@@ -522,6 +581,7 @@ impl App {
                     Some(GotoTarget::File(_, kind)) if !palette && !symbols => Some(*kind),
                     _ => None,
                 },
+                location: 0,
             })
             .collect()
     }
@@ -618,12 +678,14 @@ impl App {
                     .and_then(|root| found.path.strip_prefix(root).ok())
                     .unwrap_or(&found.path)
                     .display();
+                let location = format!("{shown}:{}:", found.line);
                 Row {
                     index,
-                    text: format!("{shown}:{}: {}", found.line, found.text),
+                    text: format!("{location} {}", found.text),
                     shortcut: None,
                     path: Some(found.path.clone()),
                     kind: None,
+                    location: location.len(),
                 }
             })
             .collect()
@@ -1160,8 +1222,35 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{App, PREVIEW_CONTEXT, buffer_preview};
+    use super::{App, PREVIEW_CONTEXT, buffer_preview, split_lines};
+    use crate::{
+        syntax::{Syntax, install::Store},
+        theme::Theme,
+    };
     use ropey::Rope;
+
+    #[test]
+    fn highlights_split_into_per_line_runs_inside_each_line() {
+        let store = Store::new().unwrap();
+        let Ok(Some(loaded)) = store.load("lua", None) else {
+            eprintln!("skipped: the lua grammar is not installed");
+            return;
+        };
+        let theme = Theme::with_overrides(toml::Table::new()).unwrap();
+        let text = Rope::from_str("local x = 1\nfunction f() end\n");
+        let mut syntax = Syntax::new(loaded, &text, 0, &theme).unwrap();
+        let spans = syntax.highlights(&text, 0..text.len_lines()).unwrap();
+        let lines = split_lines(&text, &spans);
+        assert_eq!(lines.len(), text.len_lines());
+        for (line, runs) in lines.iter().enumerate() {
+            let len = text.line(line).len_chars();
+            for (range, _) in runs {
+                assert!(range.start < range.end && range.end <= len);
+            }
+        }
+        // `function` on the second line is a keyword, so the second line has a run.
+        assert!(!lines[1].is_empty());
+    }
 
     /// A file of `count` lines, `line 1` to `line N`.
     fn numbered_file(count: usize) -> (tempfile::TempDir, std::path::PathBuf) {

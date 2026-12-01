@@ -77,6 +77,10 @@ name = "default"
 "popup.title" = { modifiers = ["bold"] }
 # Usage and key hints, such as the hidden-files toggle on a finder's bottom border.
 "popup.hint" = { modifiers = ["dim"] }
+# The location of a grep hit in the finder (`path:line:`), before the matched line.
+"popup.location" = { fg = "yellow", modifiers = ["bold"] }
+# The key of a key hint, such as `g` in `g  goto`. The description keeps the row's color.
+"popup.key" = { modifiers = ["bold"] }
 "notification" = { fg = "white", bg = "black" }
 # Search matches in the buffer (ctrl+f): the other matches, the current one, and the ones
 # marked with the mark key (ctrl+d in the search bar).

@@ -128,6 +128,7 @@ fn explorer_rows(
             shortcut: None,
             path: Some(path),
             kind,
+            location: 0,
         });
     };
     let mut entries: Vec<_> = listed
