@@ -178,7 +178,7 @@
     },
     "javascript": {
       "servers": [
-        "typescript-language-server"
+        "tsc-lsp"
       ],
       "roots": [
         "package.json",
@@ -188,7 +188,7 @@
     },
     "jsx": {
       "servers": [
-        "typescript-language-server"
+        "tsc-lsp"
       ],
       "roots": [
         "package.json",
@@ -198,7 +198,7 @@
     },
     "typescript": {
       "servers": [
-        "typescript-language-server"
+        "tsc-lsp"
       ],
       "roots": [
         "package.json",
@@ -217,7 +217,7 @@
     },
     "tsx": {
       "servers": [
-        "typescript-language-server"
+        "tsc-lsp"
       ],
       "roots": [
         "package.json",
@@ -2143,6 +2143,13 @@
           "watcher": "server"
         }
       }
+    },
+    "tsc-lsp": {
+      "command": [
+        "tsc",
+        "--lsp",
+        "--stdio"
+      ]
     },
     "typescript-language-server": {
       "command": [
