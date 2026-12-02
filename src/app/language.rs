@@ -77,9 +77,12 @@ impl App {
                         .map_err(|error| super::read_error(&path, &error))?,
                 ),
             };
-            let buffer = match index {
-                Some(index) => &self.documents[index].buffer,
-                None => new_buffer.as_ref().expect("prepared unopened buffer"),
+            let buffer = match (index, new_buffer.as_ref()) {
+                (Some(index), _) => &self.documents[index].buffer,
+                (None, Some(buffer)) => buffer,
+                (None, None) => {
+                    return Err(internal_error!("{name}: the unopened file was not loaded"));
+                }
             };
             let positions = Positions::of(encoding, buffer.text());
             let edits = prepare_lsp_edits(buffer, positions, file.edits)
@@ -93,9 +96,13 @@ impl App {
         let mut total = 0;
         for (index, new_buffer, edits) in plans {
             let added = index.is_none();
-            let index = index.unwrap_or_else(|| {
-                self.push_document(new_buffer.expect("prepared unopened buffer"))
-            });
+            let index = match (index, new_buffer) {
+                (Some(index), _) => index,
+                (None, Some(buffer)) => self.push_document(buffer),
+                (None, None) => {
+                    return Err(internal_error!("a planned file has no buffer"));
+                }
+            };
             total += edits.len();
             self.commit_external_edits(index, edits);
             if added {

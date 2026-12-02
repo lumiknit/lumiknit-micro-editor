@@ -79,13 +79,9 @@ fn explorer_rows(
     listing: &RefCell<Option<Listing>>,
 ) -> (Vec<Row>, usize) {
     let path = Path::new(input);
-    let path = if path.starts_with("~") {
-        std::env::var_os("HOME").map_or_else(
-            || root.join(path),
-            |home| PathBuf::from(home).join(path.strip_prefix("~").unwrap()),
-        )
-    } else {
-        root.join(path)
+    let path = match (path.strip_prefix("~"), std::env::var_os("HOME")) {
+        (Ok(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => root.join(path),
     };
     let browsing = input.is_empty()
         || input.ends_with(std::path::is_separator)

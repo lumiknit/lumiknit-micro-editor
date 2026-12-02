@@ -55,15 +55,15 @@ impl App {
     }
 
     pub fn pane_buffer(&self, pane: usize) -> &Buffer {
-        if self.panes.showing_saved(pane) {
-            return self
+        // `showing_saved` is derived from the same field, so the saved buffer is present here.
+        if self.panes.showing_saved(pane)
+            && let Some(saved) = self
                 .panes
                 .comparison
                 .as_ref()
-                .unwrap()
-                .saved
-                .as_ref()
-                .unwrap();
+                .and_then(|c| c.saved.as_ref())
+        {
+            return saved;
         }
         &self.documents[self.panes.entries[pane].document].buffer
     }
@@ -82,6 +82,8 @@ impl App {
         let active = pane == self.panes.active;
         let search = active.then_some(self.search.as_ref()).flatten();
         if self.panes.showing_saved(pane) {
+            // `showing_saved` is true only when `comparison.saved` is set. The `if let` form
+            // cannot be used here: it makes the borrow checker reject the live path below.
             let comparison = self.panes.comparison.as_mut().unwrap();
             let buffer = comparison.saved.as_ref().unwrap();
             return PaneRender {
@@ -133,8 +135,10 @@ impl App {
 
     pub(super) fn active_view(&mut self) -> &mut View {
         let pane = self.panes.active;
-        if self.panes.showing_saved(pane) {
-            return &mut self.panes.comparison.as_mut().unwrap().saved_view;
+        if self.panes.showing_saved(pane)
+            && let Some(comparison) = self.panes.comparison.as_mut()
+        {
+            return &mut comparison.saved_view;
         }
         let entry = &mut self.panes.entries[pane];
         &mut entry

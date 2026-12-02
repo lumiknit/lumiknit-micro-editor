@@ -1,6 +1,6 @@
 use super::worker::{LazyWorker, Unavailable, recv_batch};
+use crate::vcs;
 use std::{
-    collections::HashSet,
     env, fs,
     path::{Path, PathBuf},
     process::Command,
@@ -250,24 +250,6 @@ fn run_scans(jobs: mpsc::Receiver<ScanKey>, results: mpsc::Sender<(ScanKey, List
     }
 }
 
-/// The NUL-terminated records of `git ls-files -z` output.
-fn records<'a>(output: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
-    output
-        .split(|&byte| byte == 0)
-        .filter(|record| !record.is_empty())
-}
-
-/// The output of `git ls-files -z <args>` in `root`, or `None` if git fails.
-fn git_ls_files(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let output = git_at(root)
-        .arg("ls-files")
-        .arg("-z")
-        .args(args)
-        .output()
-        .ok()?;
-    output.status.success().then_some(output.stdout)
-}
-
 /// Whether a listed path is a file: a folder never is, and a symlink only when it resolves to
 /// a file, as `Path::is_file` would.
 fn is_listed_file(path: &Path, kind: FileKind) -> bool {
@@ -282,34 +264,22 @@ fn is_listed_file(path: &Path, kind: FileKind) -> bool {
 /// tracked file comes from its index mode, so it needs no lstat. Only untracked files are
 /// stat'ed. `None` if git fails.
 fn git_files(root: &Path) -> Option<Vec<(PathBuf, FileKind)>> {
-    let staged = git_ls_files(root, &["--stage"])?;
-    let deleted = git_ls_files(root, &["--deleted"])?;
-    let untracked = git_ls_files(root, &["--others", "--exclude-standard"])?;
-    let deleted: HashSet<&[u8]> = records(&deleted).collect();
     let mut files = Vec::new();
-    for record in records(&staged) {
-        // Each record is `<mode> <object> <stage>TAB<path>`.
-        let Some(tab) = record.iter().position(|&byte| byte == b'\t') else {
-            continue;
-        };
-        let (meta, name) = (&record[..tab], &record[tab + 1..]);
-        if deleted.contains(name) {
+    for (path, stored) in vcs::tracked_files(root)? {
+        // A tracked file missing from the disk is deleted, so it is not listed.
+        if fs::symlink_metadata(&path).is_err() {
             continue;
         }
-        let kind = match meta.split(|&byte| byte == b' ').next() {
-            Some(b"100755") => FileKind::Executable,
-            Some(b"120000") => FileKind::Symlink,
-            // A submodule is a folder.
-            Some(b"160000") => continue,
-            _ => FileKind::Regular,
+        let kind = match stored {
+            vcs::StoredKind::Regular => FileKind::Regular,
+            vcs::StoredKind::Executable => FileKind::Executable,
+            vcs::StoredKind::Symlink => FileKind::Symlink,
         };
-        let path = root.join(path_from_bytes(name));
         if is_listed_file(&path, kind) {
             files.push((path, kind));
         }
     }
-    for name in records(&untracked) {
-        let path = root.join(path_from_bytes(name));
+    for path in vcs::untracked_files(root)? {
         let Some(kind) = path_kind(&path) else {
             continue;
         };
@@ -323,13 +293,7 @@ fn git_files(root: &Path) -> Option<Vec<(PathBuf, FileKind)>> {
 /// Lists the files under the git root of `current`, or under `current` outside a repository.
 /// Runs on the worker thread.
 fn scan_workspace(current: PathBuf, hidden: bool) -> Listing {
-    let root = git_at(&current)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| path_from_bytes(output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout)))
-        .unwrap_or(current);
+    let root = vcs::work_tree(&current).unwrap_or(current);
     if let Some(files) = git_files(&root) {
         return (root, files, false);
     }
@@ -378,26 +342,20 @@ fn scan_workspace(current: PathBuf, hidden: bool) -> Listing {
 }
 
 /// A `git -C <directory>` command. Every git call in the app is built here.
+///
+/// `core.fsmonitor` is turned off because git runs the program it names, and a repository
+/// that is merely opened can set it in its own `.git/config`.
 pub(crate) fn git_at(directory: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(directory);
+    cmd.arg("-C")
+        .arg(directory)
+        .args(["-c", "core.fsmonitor=false"]);
     cmd
 }
 
 pub(super) fn is_hidden(path: &Path) -> bool {
     path.components()
         .any(|part| part.as_os_str().to_string_lossy().starts_with('.'))
-}
-
-#[cfg(unix)]
-fn path_from_bytes(path: &[u8]) -> PathBuf {
-    use std::os::unix::ffi::OsStrExt;
-    PathBuf::from(std::ffi::OsStr::from_bytes(path))
-}
-
-#[cfg(not(unix))]
-fn path_from_bytes(path: &[u8]) -> PathBuf {
-    PathBuf::from(String::from_utf8_lossy(path).as_ref())
 }
 
 #[cfg(all(test, unix))]

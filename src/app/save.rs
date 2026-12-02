@@ -118,7 +118,9 @@ impl App {
         if !self.saving_after_format(formatting) {
             return;
         }
-        let pending = self.pending_save.take().expect("checked pending save");
+        let Some(pending) = self.pending_save.take() else {
+            return;
+        };
         if cancelled {
             self.info("Save cancelled");
         } else if let Err(error) = self.complete_save(pending.request, false) {
@@ -138,7 +140,9 @@ impl App {
             .as_ref()
             .is_some_and(|pending| pending.request.document == document)
         {
-            let pending = self.pending_save.take().expect("checked pending save");
+            let Some(pending) = self.pending_save.take() else {
+                return;
+            };
             if let Formatting::Lsp(id) = pending.formatting {
                 self.lsp.cancel_formatting(id);
             }
@@ -253,7 +257,11 @@ impl App {
                 continue;
             }
             // Bulk saves run the synchronous save hooks. Single-buffer saves can also format.
-            let path = buffer.path.clone().expect("checked paths");
+            let Some(path) = buffer.path.clone() else {
+                return Err(internal_error!(
+                    "a dirty buffer without a path reached save all"
+                ));
+            };
             let request = self.save_request(index, path, AfterSave::SaveAll { quit });
             match self.write_save(request, false) {
                 Ok(Some(_)) => {}

@@ -1,3 +1,5 @@
+#[macro_use]
+mod internal;
 mod app;
 mod buffer;
 mod cli;
@@ -19,6 +21,7 @@ mod textobject;
 mod textutil;
 mod theme;
 mod ui;
+mod vcs;
 
 use app::App;
 use clap::Parser;

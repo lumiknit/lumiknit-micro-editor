@@ -419,6 +419,7 @@ impl Frame {
         let active = app.active_pane();
         let now = Instant::now();
         let layout = ScreenLayout::new(width, height, app.split(), active);
+        // `ScreenLayout::new` always fills the active pane's slot, so this cannot be None.
         let active_rect = layout.panes[active].unwrap();
         // Overlays sit above the status line in the active pane.
         let editor = Rect {
@@ -444,6 +445,7 @@ impl Frame {
                 process_dir(),
             ))
         });
+        // The same slot as `active_rect` above, so it is built too.
         let active_pane = panes[active].as_ref().unwrap();
         let has_search_box = search.is_some();
         let mut popup = search.or_else(|| {

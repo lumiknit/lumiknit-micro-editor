@@ -817,7 +817,9 @@ impl Buffer {
             let mut position = range.start;
             while position > start {
                 position -= 1;
-                let ch = previous.prev().unwrap();
+                let Some(ch) = previous.prev() else {
+                    break;
+                };
                 if is_indent(ch) {
                     continue;
                 }
@@ -2088,14 +2090,27 @@ fn write_file(target: &Path, bytes: &[u8], replace: bool, atomic: bool) -> io::R
     if !metadata.is_file() {
         return Err(io::Error::other("Expected a regular file"));
     }
-    if atomic
-        && !is_hard_linked(&metadata)
-        && let Ok(staged) = stage(target, bytes, &metadata)
-    {
-        return staged
-            .persist(target)
-            .map(|_| ())
-            .map_err(|error| error.error);
+    if atomic && !is_hard_linked(&metadata) {
+        let staged = match stage(target, bytes, &metadata) {
+            Ok(staged) => staged,
+            // The folder does not allow a temporary file, so the file is written in place.
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                return write_in_place(target, bytes);
+            }
+            // Any other failure, such as a full disk, is reported. The file is left untouched.
+            Err(error) => return Err(error),
+        };
+        match keep_owner(staged.path(), &metadata) {
+            Ok(()) => {
+                return staged
+                    .persist(target)
+                    .map(|_| ())
+                    .map_err(|error| error.error);
+            }
+            // Without root the owner cannot be kept, so the file is written in place instead.
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+            Err(error) => return Err(error),
+        }
     }
     write_in_place(target, bytes)
 }
@@ -2130,8 +2145,8 @@ fn write_new(target: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
     persisted.map(|_| ()).map_err(|error| error.error)
 }
 
-/// Writes `bytes` to a temporary file beside `target`, with the permissions and owner of the
-/// existing file `metadata`. An error means the file cannot be replaced by a rename.
+/// Writes `bytes` to a temporary file beside `target`, with the permissions of the existing
+/// file `metadata`. The owner is set by the caller. An error means nothing was replaced.
 fn stage(
     target: &Path,
     bytes: &[u8],
@@ -2140,19 +2155,20 @@ fn stage(
     let parent = target.parent().unwrap_or(Path::new("."));
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.as_file_mut().write_all(bytes)?;
-    keep_owner(file.path(), metadata)?;
     file.as_file().set_permissions(metadata.permissions())?;
     file.as_file().sync_all()?;
     Ok(file)
 }
 
 /// Rewrites the file in place. The file keeps its inode, owner, and hard links.
+///
+/// The old bytes are overwritten rather than truncated first, and the length is set last. If
+/// the write fails (for example, the disk is full), the file is never left empty. It may
+/// hold a mix of old and new bytes, and the error is returned to the user.
 fn write_in_place(target: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(target)?;
+    let mut file = fs::OpenOptions::new().write(true).open(target)?;
     file.write_all(bytes)?;
+    file.set_len(bytes.len() as u64)?;
     file.sync_all()
 }
 

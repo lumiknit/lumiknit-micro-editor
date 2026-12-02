@@ -68,14 +68,48 @@ fn open_url(url: &str) -> Result<(), String> {
     } else {
         "xdg-open"
     };
-    std::process::Command::new(opener)
+    let child = std::process::Command::new(opener)
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map(drop)
-        .map_err(|error| format!("{opener}: {error}"))
+        .map_err(|error| format!("{opener}: {error}"))?;
+    reap_in_background(child);
+    Ok(())
+}
+
+/// Waits for `child` on a background thread. Dropping a `Child` without waiting leaves a
+/// zombie process until the editor exits, so every detached child is reaped this way.
+fn reap_in_background(mut child: std::process::Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+}
+
+#[cfg(all(test, unix))]
+mod reap_tests {
+    use super::reap_in_background;
+    use std::{process::Command, time::Duration};
+
+    #[test]
+    fn detached_child_is_reaped() {
+        let child = Command::new("true").spawn().expect("spawn true");
+        let pid = child.id();
+        reap_in_background(child);
+        // `ps` prints nothing once the process is gone. A zombie still shows with state `Z`.
+        for _ in 0..200 {
+            let stat = Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .expect("run ps");
+            if stat.stdout.trim_ascii().is_empty() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("child {pid} stayed as a zombie");
+    }
 }
 
 fn parse_number(text: &str, what: &str) -> Result<usize, String> {
@@ -284,7 +318,9 @@ impl App {
                 return Err("Nothing to shrink".into());
             }
         }
-        let (_, previous) = self.expand_stack.pop().expect("checked above");
+        let Some((_, previous)) = self.expand_stack.pop() else {
+            return Err("Nothing to shrink".into());
+        };
         self.buffer_mut().set_selections(previous);
         self.focus_cursor();
         Ok(())

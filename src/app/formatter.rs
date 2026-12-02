@@ -1,7 +1,7 @@
 use super::{
     App,
     save::Formatting,
-    shell::{ShellOptions, StdinSource, shell_quote},
+    shell::{Program, ShellOptions, StdinSource},
 };
 use crate::{buffer::Buffer, edit::validate_sorted, lsp};
 use serde::Deserialize;
@@ -72,27 +72,32 @@ impl App {
         if let Some(config) = config
             && let Some((name, args)) = config.command()
         {
-            match config
-                .resolve(directory)
-                .expect("enabled external formatter")
-            {
-                Ok(executable) => {
-                    let mut cmd = shell_quote(&executable.to_string_lossy());
+            match config.resolve(directory) {
+                Some(Ok(executable)) => {
                     let file = path.to_string_lossy();
-                    for arg in args {
-                        cmd.push(' ');
-                        cmd.push_str(&shell_quote(&arg.replace("{file}", &file)));
-                    }
+                    // No shell: the executable and each argument reach the program unchanged.
+                    let program = Program::Direct {
+                        program: executable,
+                        args: args
+                            .iter()
+                            .map(|arg| arg.replace("{file}", &file))
+                            .collect(),
+                    };
                     let options = ShellOptions {
                         stdin: StdinSource::Buffer,
                         ..ShellOptions::pipe()
                     };
-                    self.start_shell(name.to_owned(), cmd, options)?;
-                    let job = self.shell.running_job_id().expect("formatter job started");
+                    self.start_program(name.to_owned(), program, options)?;
+                    let job = self
+                        .shell
+                        .running_job_id()
+                        .ok_or_else(|| internal_error!("the formatter job did not start"))?;
                     return Ok(Formatting::Shell(job));
                 }
-                Err(error) if config.config_base.is_some() => return Err(error),
-                Err(error) => unavailable = Some(error),
+                Some(Err(error)) if config.config_base.is_some() => return Err(error),
+                Some(Err(error)) => unavailable = Some(error),
+                // `command()` returned `Some`, so `resolve` cannot return `None` here.
+                None => {}
             }
         }
         let indent = self.buffer().indentation();

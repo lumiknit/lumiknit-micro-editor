@@ -30,8 +30,14 @@ impl Transport {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let stdin = child.stdin.take().expect("piped stdin");
-        let stdout = child.stdout.take().expect("piped stdout");
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            // Reap the child so a failed start does not leave it running or as a zombie.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other(
+                "the server's stdin or stdout was not piped",
+            ));
+        };
         let (read, input) = mpsc::channel();
         let (output, written) = mpsc::channel::<Value>();
         let write_errors = read.clone();

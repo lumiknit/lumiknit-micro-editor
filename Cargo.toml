@@ -1,6 +1,6 @@
 [package]
 name = "lumiknit-micro-editor"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 
 [[bin]]
@@ -25,6 +25,7 @@ tree-sitter = { version = "0.27", features = ["wasm"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 url = "2"
+gix = { version = "0.91", default-features = false, features = ["basic", "dirwalk", "sha1"] }
 
 [profile.release]
 opt-level = 3

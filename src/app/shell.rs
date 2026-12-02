@@ -111,11 +111,38 @@ pub(super) enum LastPart {
     Exit,
 }
 
+/// What a run executes. A typed command line goes through the shell. A formatter runs its
+/// program directly, so its file name and arguments are never parsed by a shell.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Program {
+    /// Passed to `sh -c`, or to `pwsh` on Windows.
+    Shell(String),
+    Direct {
+        program: PathBuf,
+        args: Vec<String>,
+    },
+}
+
+impl Program {
+    /// The text shown for the run, such as `$ tr a-z A-Z` in `shell:last_*`.
+    fn display(&self) -> String {
+        match self {
+            Self::Shell(command) => command.clone(),
+            Self::Direct { program, args } => std::iter::once(program.display().to_string())
+                .chain(args.iter().cloned())
+                .collect::<Vec<_>>()
+                .join(" "),
+        }
+    }
+}
+
 pub(super) struct Job {
     id: u64,
     /// Name shown in notices.
     label: String,
-    /// Command line run with `sh -c`.
+    /// What each run executes. Kept so the next run can start with the same program.
+    program: Program,
+    /// `program.display()`, kept for `shell:last_*`.
     command: String,
     options: ShellOptions,
     /// Buffer identity and version captured when the job started.
@@ -194,11 +221,21 @@ impl App {
         self.shell.running.is_some()
     }
 
-    /// Starts `cmd` in the background. `label` is shown in the running notice.
+    /// Starts `cmd` in the background through the shell. `label` is shown in the running notice.
     pub(super) fn start_shell(
         &mut self,
         label: String,
         cmd: String,
+        options: ShellOptions,
+    ) -> Result<(), String> {
+        self.start_program(label, Program::Shell(cmd), options)
+    }
+
+    /// Starts `program` in the background. `label` is shown in the running notice.
+    pub(super) fn start_program(
+        &mut self,
+        label: String,
+        program: Program,
         options: ShellOptions,
     ) -> Result<(), String> {
         if self.shell.running.is_some() {
@@ -232,13 +269,14 @@ impl App {
 
         let id = self.shell.next_id;
         let stdin = stdin_for(&options, &text, ranges[0].clone());
-        let (pid, child) = self.launch(id, &cmd, &directory, stdin)?;
+        let (pid, child) = self.launch(id, &program, &directory, stdin)?;
         self.shell.next_id += 1;
         self.job_notice(id, format!("running: {label}"));
         self.shell.running = Some(Job {
             id,
             label,
-            command: cmd,
+            command: program.display(),
+            program,
             options,
             ticket,
             text,
@@ -291,13 +329,15 @@ impl App {
         else {
             return false;
         };
-        let mut job = self.shell.running.take().expect("checked running job");
+        let Some(mut job) = self.shell.running.take() else {
+            return false;
+        };
         let failed = !run_ok(&output, job.options.check_exit);
         job.done.push(output);
         // The next selection runs only when every run so far succeeded.
         if !failed && job.done.len() < job.runs.len() {
             let stdin = job.stdin(job.done.len());
-            match self.launch(job.id, &job.command, &job.directory, stdin) {
+            match self.launch(job.id, &job.program, &job.directory, stdin) {
                 Ok((pid, child)) => {
                     job.pid = pid;
                     job.child = child;
@@ -320,11 +360,11 @@ impl App {
     fn launch(
         &mut self,
         job: u64,
-        cmd: &str,
+        program: &Program,
         directory: &Path,
         input: Option<(Rope, Range<usize>)>,
     ) -> Result<(u32, Arc<Mutex<Child>>), String> {
-        let (pid, child) = spawn(cmd, directory)?;
+        let (pid, child) = spawn(program, directory)?;
         let request = Request {
             job,
             child: Arc::clone(&child),
@@ -508,16 +548,15 @@ fn stdin_for(
     (options.stdin != StdinSource::None).then(|| (text.clone(), range))
 }
 
-/// Starts `cmd` with `sh -c` in its own process group. Returns its pid and the child.
-fn spawn(cmd: &str, directory: &Path) -> Result<(u32, Arc<Mutex<Child>>), String> {
-    let mut command = if cfg!(windows) {
-        let mut command = Process::new("cmd");
-        command.arg("/C").arg(cmd);
-        command
-    } else {
-        let mut command = Process::new("sh");
-        command.arg("-c").arg(cmd);
-        command
+/// Starts `program` in its own process group. Returns its pid and the child.
+fn spawn(program: &Program, directory: &Path) -> Result<(u32, Arc<Mutex<Child>>), String> {
+    let mut command = match program {
+        Program::Shell(cmd) => shell_command(cmd),
+        Program::Direct { program, args } => {
+            let mut command = Process::new(program);
+            command.args(args);
+            command
+        }
     };
     command
         .current_dir(directory)
@@ -532,6 +571,22 @@ fn spawn(cmd: &str, directory: &Path) -> Result<(u32, Arc<Mutex<Child>>), String
     let child = command.spawn().map_err(|error| format!("shell: {error}"))?;
     let pid = child.id();
     Ok((pid, Arc::new(Mutex::new(child))))
+}
+
+/// The shell for a typed command line: `sh -c` on Unix, and PowerShell 7 (`pwsh`) on Windows.
+/// `-Command` makes the command's stdin available as `$input`, so filters still work.
+fn shell_command(cmd: &str) -> Process {
+    if cfg!(windows) {
+        let mut command = Process::new("pwsh.exe");
+        command
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+            .arg(cmd);
+        command
+    } else {
+        let mut command = Process::new("sh");
+        command.arg("-c").arg(cmd);
+        command
+    }
 }
 
 /// Stops a run: its process group (the shell and its children), then the child itself.
@@ -649,15 +704,6 @@ fn exit_detail(code: Option<i32>) -> String {
     }
 }
 
-/// Quotes one argument for `sh -c` (or `cmd /C` on Windows).
-pub(crate) fn shell_quote(text: &str) -> String {
-    if cfg!(windows) {
-        format!("\"{}\"", text.replace('"', "\\\""))
-    } else {
-        format!("'{}'", text.replace('\'', "'\\''"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -670,17 +716,6 @@ mod tests {
         assert_eq!(ShellOptions::pipe().output, OutputMode::Replace);
         assert_eq!(ShellOptions::pipe_append().output, OutputMode::Append);
         assert!(ShellOptions::pipe().check_exit && ShellOptions::pipe_append().check_exit);
-    }
-
-    #[test]
-    fn quoting_survives_spaces_and_quotes() {
-        assert_eq!(
-            shell_quote("a b"),
-            if cfg!(windows) { "\"a b\"" } else { "'a b'" }
-        );
-        if !cfg!(windows) {
-            assert_eq!(shell_quote("it's"), "'it'\\''s'");
-        }
     }
 
     #[cfg(unix)]

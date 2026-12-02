@@ -451,7 +451,9 @@ pub fn replacements(buffer: &Buffer, input: &str) -> Result<Vec<(Range<usize>, S
         let scope = text.slice(range.clone()).to_string();
         let mut map = CharMap::new(&scope, range.start);
         for captures in regex.captures_iter(&scope) {
-            let found = captures.get(0).expect("the regex matched");
+            let Some(found) = captures.get(0) else {
+                continue;
+            };
             let range = map.range(found.range());
             if previous_range.as_ref() == Some(&range) {
                 continue;

@@ -1,13 +1,11 @@
 use super::{
     App,
-    files::git_at,
     worker::{LazyWorker, Unavailable, recv_batch},
 };
-use crate::{config::GitBase, diff::LineDiff, edit::ChangeSet};
+use crate::{config::GitBase, diff::LineDiff, edit::ChangeSet, vcs};
 use ropey::Rope;
 use std::{
     collections::HashSet,
-    ffi::OsString,
     path::{Path, PathBuf},
     sync::mpsc,
     time::{Duration, Instant},
@@ -480,33 +478,10 @@ fn latest_only(batch: Vec<Job>) -> Vec<Job> {
 }
 
 fn baseline(path: &Path, base: GitBase) -> Option<String> {
-    let directory = path.parent()?;
-    let name = path.file_name()?;
-    // Git resolves :./path and HEAD:./path relative to this file's directory.
-    let repo = git_at(directory)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
-        .ok()?;
-    if !repo.status.success() || repo.stdout != b"true\n" {
-        return None;
-    }
-    let mut object = OsString::from(match base {
-        GitBase::Head => "HEAD:./",
-        GitBase::Index => ":./",
-    });
-    object.push(name);
-    let result = git_at(directory)
-        .arg("show")
-        .arg(object)
-        .arg("--")
-        .output()
-        .ok()?;
-    if result.status.success() {
-        String::from_utf8(result.stdout).ok()
-    } else {
-        // Missing from the chosen base (including new files in an unborn branch).
-        Some(String::new())
-    }
+    // A file missing from the base gives empty bytes, such as a new file in an unborn branch.
+    let from_index = matches!(base, GitBase::Index);
+    let bytes = vcs::base_bytes(path, from_index)?;
+    String::from_utf8(bytes).ok()
 }
 
 #[cfg(test)]

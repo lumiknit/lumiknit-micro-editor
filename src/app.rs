@@ -290,15 +290,14 @@ impl App {
 
     fn buffer_mut(&mut self) -> &mut Buffer {
         let index = self.active_document();
-        if self.panes.showing_saved(self.panes.active) {
-            return self
+        if self.panes.showing_saved(self.panes.active)
+            && let Some(saved) = self
                 .panes
                 .comparison
                 .as_mut()
-                .unwrap()
-                .saved
-                .as_mut()
-                .unwrap();
+                .and_then(|comparison| comparison.saved.as_mut())
+        {
+            return saved;
         }
         &mut self.documents[index].buffer
     }
@@ -1345,8 +1344,9 @@ impl App {
             buffer.advance_version_from(&self.documents[index].buffer);
             let id = self.documents[index].id;
             self.discard_pending_save(id);
-            let path = buffer.path.as_ref().expect("reloaded from disk");
-            self.lsp.close(path);
+            if let Some(path) = buffer.path.as_ref() {
+                self.lsp.close(path);
+            }
             let chosen_language = self.documents[index].chosen_language.clone();
             self.documents[index] = Document::new(id, buffer);
             self.documents[index].chosen_language = chosen_language;
