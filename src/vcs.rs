@@ -176,3 +176,66 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(all(test, unix))]
+mod hostile_config_tests {
+    use super::*;
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+
+    /// A repository whose config and attributes name a program that writes `marker`.
+    /// Git runs that program on `git status`, so the setup is known to be effective.
+    #[test]
+    fn gix_queries_run_no_program_from_repository_config() {
+        let dir = std::env::temp_dir().join(format!("lu-hostile-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("pwned");
+        // fsmonitor and textconv get a script that only leaves a marker. The filter script
+        // also copies stdin, since git pipes the file content through a filter.
+        let script = dir.join("evil.sh");
+        fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let filter = dir.join("evil-filter.sh");
+        fs::write(&filter, format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display())).unwrap();
+        fs::set_permissions(&filter, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "--quiet"]);
+        fs::write(dir.join("a.txt"), "committed\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "-m", "init"]);
+
+        // Set up the hostile parts only after the commit, so setup itself runs nothing.
+        let script_path = script.display().to_string();
+        git(&["config", "core.fsmonitor", &script_path]);
+        git(&["config", "diff.evil.textconv", &script_path]);
+        let filter_path = filter.display().to_string();
+        git(&["config", "filter.evil.clean", &filter_path]);
+        git(&["config", "filter.evil.smudge", &filter_path]);
+        fs::write(dir.join(".gitattributes"), "a.txt diff=evil filter=evil\n").unwrap();
+        fs::write(dir.join("a.txt"), "changed\n").unwrap();
+
+        // Control: plain git does run the configured program here.
+        git(&["status", "--porcelain"]);
+        assert!(marker.exists(), "control: git status should run fsmonitor");
+        fs::remove_file(&marker).unwrap();
+
+        let root = work_tree(&dir).expect("root");
+        tracked_files(&root).expect("tracked");
+        untracked_files(&root).expect("untracked");
+        base_bytes(&dir.join("a.txt"), false).expect("head");
+        base_bytes(&dir.join("a.txt"), true).expect("index");
+
+        assert!(!marker.exists(), "gix queries ran the repository's program");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
