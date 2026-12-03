@@ -244,8 +244,8 @@ fn line_local_patterns_are_recognized() {
 #[test]
 fn random_edits_match_a_full_rescan() {
     let patterns = [
-        "ab", "a", "b+", r"\bab\b", "(?m)^a", "(?m)b$", "(?m)^$", "x*", r"a\nb", r"[^a]",
-        r"\s", "a|ab",
+        "ab", "a", "b+", r"\bab\b", "(?m)^a", "(?m)b$", "(?m)^$", "x*", r"a\nb", r"[^a]", r"\s",
+        "a|ab",
     ];
     let alphabet = ['a', 'b', ' ', '\n'];
     let mut rng = Lcg(7);

@@ -120,6 +120,8 @@ fn goto_prefix_binds_plain_and_ctrl_keys_to_the_same_commands() {
     assert!(command("ctrl+g ctrl+h") == command("ctrl+g h"));
     assert!(command("ctrl+g |") == Some(vec![find("nav:goto_column").unwrap()]));
     assert!(command("ctrl+t 3") == Some(vec![find("pane:split_side_by_side").unwrap()]));
+    assert!(command("ctrl+t c") == Some(vec![find("edit:copy_pos").unwrap()]));
+    assert!(command("ctrl+t ctrl+c") == command("ctrl+t c"));
     assert!(command("ctrl+l =") == Some(vec![find("edit:format").unwrap()]));
     // The old ctrl+g window and pipe keys are gone.
     assert!(command("ctrl+g 3").is_none());
@@ -198,9 +200,7 @@ fn binding_value_is_one_command_or_a_sequence() {
             .unwrap()
     };
     assert!(commands_of("ctrl+j") == [find("file:save").unwrap()]);
-    assert!(
-        commands_of("ctrl+k") == [find("nav:line_start").unwrap(), find("edit:cut").unwrap()]
-    );
+    assert!(commands_of("ctrl+k") == [find("nav:line_start").unwrap(), find("edit:cut").unwrap()]);
 }
 
 #[test]
@@ -323,8 +323,7 @@ fn later_mounts_override_earlier_ones_and_unknown_groups_are_errors() {
 
 #[test]
 fn default_mounts_bind_the_built_in_groups() {
-    let config: KeymapConfig =
-        toml::from_str("mount = [\"alty\", \"core\", \"user\"]").unwrap();
+    let config: KeymapConfig = toml::from_str("mount = [\"alty\", \"core\", \"user\"]").unwrap();
     assert!(Keymap::compile(&config).is_ok());
 }
 

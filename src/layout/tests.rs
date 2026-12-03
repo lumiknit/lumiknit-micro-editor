@@ -52,9 +52,7 @@ fn hiding_gutter_columns_updates_cursor_and_mouse_coordinates() {
         line_numbers: LineNumbers::Off,
         ..view_options()
     };
-    for (diagnostics, diff, text_column) in
-        [(true, true, 3), (false, true, 2), (false, false, 1)]
-    {
+    for (diagnostics, diff, text_column) in [(true, true, 3), (false, true, 2), (false, false, 1)] {
         options.gutter.diagnostics = diagnostics;
         options.gutter.diff = diff;
         let viewport = Viewport::build(&buffer, &mut view, 20, 5, &options, 0, None);

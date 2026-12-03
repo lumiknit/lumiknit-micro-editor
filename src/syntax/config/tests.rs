@@ -1,5 +1,5 @@
 use super::*;
-use crate::editing::Indentation;
+use crate::editing::DetectedIndent;
 
 fn languages(user: &str) -> Result<Languages, String> {
     let user: BTreeMap<String, toml::Table> = toml::from_str(user).unwrap();
@@ -40,10 +40,7 @@ fn grammar_sources_accept_prebuilt_with_or_without_a_repository() {
 
 fn editing_of(languages: &Languages, path: &str) -> crate::editing::Editing {
     let rule = languages.for_path(Path::new(path)).unwrap();
-    rule.editing.clone().resolve(Indentation {
-        tabs: false,
-        width: 2,
-    })
+    rule.editing.clone().resolve(None, true)
 }
 
 #[test]
@@ -70,12 +67,39 @@ fn layers_merge_default_builtin_then_user_language() {
     assert!(editing_of(&languages, "Makefile").pairs.pairs().is_empty());
 
     // A buffer without a language gets the defaults alone.
-    let base = languages.base_editing().clone().resolve(Indentation {
-        tabs: false,
-        width: 2,
-    });
+    let base = languages.base_editing().clone().resolve(None, true);
     assert_eq!(base.indent.width, 2);
     assert!(base.pairs.pairs().is_empty());
+
+    // Auto-detection uses the detected space width over the language's tab_size,
+    // while detected tabs keep the language's tab_size.
+    let detected_spaces = languages
+        .for_path(Path::new("main.go"))
+        .unwrap()
+        .editing
+        .clone()
+        .resolve(Some(DetectedIndent::Spaces(2)), true);
+    assert!(!detected_spaces.indent.tabs);
+    assert_eq!(detected_spaces.indent.width, 2);
+
+    let detected_tabs = languages
+        .for_path(Path::new("main.py"))
+        .unwrap()
+        .editing
+        .clone()
+        .resolve(Some(DetectedIndent::Tabs), true);
+    assert!(detected_tabs.indent.tabs);
+    assert_eq!(detected_tabs.indent.width, 2);
+
+    // When auto_detect_indent is false, detected indentation is ignored.
+    let disabled = languages
+        .for_path(Path::new("main.go"))
+        .unwrap()
+        .editing
+        .clone()
+        .resolve(Some(DetectedIndent::Spaces(2)), false);
+    assert!(disabled.indent.tabs);
+    assert_eq!(disabled.indent.width, 8);
 }
 
 #[test]
@@ -104,6 +128,8 @@ fn default_table_cannot_name_files_or_grammar() {
 fn retired_per_language_keys_are_errors() {
     assert!(languages("[language.go]\ntab_size = 8\n").is_err());
     assert!(languages("[go]\nauto_pairs = true\n").is_err());
+    assert!(languages("[default]\nauto_detect_indent = false\n").is_err());
+    assert!(languages("[go]\nindent_style = \"auto\"\n").is_err());
 }
 
 #[test]
@@ -124,4 +150,28 @@ fn explicit_file_rules_win_over_default_suffixes() {
         assert_eq!(rule.highlights.as_deref(), Some(Path::new("./rust.scm")));
     }
     assert!(config.for_path(Path::new("file.rs")).is_none());
+}
+
+#[test]
+fn language_lsp_supports_multiple_servers_by_name_or_table() {
+    let config = languages(
+        r#"
+        [python]
+        lsp = ["ty", "ruff"]
+
+        [custom_lang]
+        suffixes = [".cl"]
+        lsp = [{ command = ["srv-a", "--stdio"] }, { command = ["srv-b"] }]
+    "#,
+    )
+    .unwrap();
+
+    let py = config.rule("python").unwrap().1.lsp.as_ref().unwrap();
+    let py_names: Vec<&str> = py.slots().iter().map(|s| s[0].name.as_str()).collect();
+    assert_eq!(py_names, ["ty", "ruff"]);
+
+    let custom = config.rule("custom_lang").unwrap().1.lsp.as_ref().unwrap();
+    assert_eq!(custom.slots().len(), 2);
+    assert_eq!(custom.slots()[0][0].command, ["srv-a", "--stdio"]);
+    assert_eq!(custom.slots()[1][0].command, ["srv-b"]);
 }

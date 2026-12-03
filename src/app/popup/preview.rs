@@ -56,11 +56,19 @@ impl App {
 
     /// The tree-sitter styles of a preview text, by the language of its file or buffer. Empty
     /// when the language has no grammar or the text is too large to highlight.
-    pub(in crate::app) fn preview_styles(&self, key: &PreviewKey, text: &PreviewText) -> LineStyles {
+    pub(in crate::app) fn preview_styles(
+        &self,
+        key: &PreviewKey,
+        text: &PreviewText,
+    ) -> LineStyles {
         self.highlight_preview(key, text).unwrap_or_default()
     }
 
-    pub(in crate::app) fn highlight_preview(&self, key: &PreviewKey, text: &PreviewText) -> Option<LineStyles> {
+    pub(in crate::app) fn highlight_preview(
+        &self,
+        key: &PreviewKey,
+        text: &PreviewText,
+    ) -> Option<LineStyles> {
         if text.text.len() > PREVIEW_HIGHLIGHT_LIMIT {
             return None;
         }
@@ -81,7 +89,11 @@ impl App {
     }
 
     /// Reads the text of a preview: an open buffer's text, or a file's text when it is text.
-    pub(in crate::app) fn load_preview(&self, preview: &Preview, line: Option<usize>) -> Option<PreviewText> {
+    pub(in crate::app) fn load_preview(
+        &self,
+        preview: &Preview,
+        line: Option<usize>,
+    ) -> Option<PreviewText> {
         if let Some(index) = self.open_document(preview) {
             let text = self.documents.get(index)?.buffer.text();
             return Some(buffer_preview(text, line));

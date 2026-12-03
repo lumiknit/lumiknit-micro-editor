@@ -88,16 +88,16 @@ impl App {
                         self.reference_menu(targets);
                     }
                 },
-                lsp::Event::CodeActions(encoding, result) => match result {
+                lsp::Event::CodeActions(result) => match result {
                     Err(error) => self.lsp_failed(error),
                     Ok(actions) if actions.is_empty() => self.info("No code actions here"),
                     Ok(actions) => {
-                        self.code_action_menu(actions, encoding);
+                        self.code_action_menu(actions);
                     }
                 },
-                lsp::Event::ResolvedAction(encoding, result) => {
+                lsp::Event::ResolvedAction(server, encoding, result) => {
                     if let Err(error) =
-                        result.and_then(|action| self.apply_code_action(*action, encoding))
+                        result.and_then(|action| self.apply_code_action(server, *action, encoding))
                     {
                         self.error(error);
                     }

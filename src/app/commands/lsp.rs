@@ -3,8 +3,9 @@
 
 use super::{Def, PLAIN};
 use crate::{
-    app::{App, Popup, Prompt, PromptKind},
+    app::{App, Doc, Popup, Prompt, PromptKind},
     lsp::{Jump, Lsp},
+    popup::{Anchor, Dismiss},
     textutil::word_range,
 };
 
@@ -185,6 +186,30 @@ pub const COMMANDS: &[Def] = &[
         // Session only: the next start reads the config again.
         id: "lsp:toggle",
         run: |app| app.toggle_lsp(),
+        ..PLAIN
+    },
+    Def {
+        id: "lsp:status",
+        label: Some("LSP Status"),
+        run: |app| {
+            let document = &app.documents[app.active_document()];
+            let path = document.buffer.path.as_deref();
+            let language = document.language(&app.config.languages);
+            let name = language.map(|(name, _)| name);
+            let config = language.and_then(|(_, rule)| rule.lsp.as_ref());
+            let enabled = name
+                .zip(config)
+                .is_some_and(|(name, config)| app.lsp_enabled(name, config));
+            let text = app.lsp.status_report(path, name, config, enabled);
+            app.popup = Some(Popup::Doc(Doc {
+                title: "LSP Status",
+                text,
+                anchor: Anchor::Corner,
+                markdown: false,
+                dismiss: Dismiss::Enter,
+            }));
+            Ok(())
+        },
         ..PLAIN
     },
 ];

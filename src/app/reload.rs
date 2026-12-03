@@ -41,6 +41,10 @@ impl App {
                     .take()
                     .and_then(|fresh| buffer.adopt_disk_text(fresh, limit))
             });
+            self.documents[index].apply_editing(
+                &self.config.languages,
+                self.config.settings.editor.auto_detect_indent,
+            );
             self.refresh_git(index);
             self.update_saved_comparison(index);
         }

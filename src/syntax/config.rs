@@ -243,7 +243,7 @@ impl Languages {
         let mut formatters: BTreeMap<String, toml::Table> =
             toml::from_str(include_str!("../../runtime/formatters.toml"))
                 .map_err(|error| format!("Default formatters: {error}"))?;
-        let mut lsp_catalog = crate::lsp::defaults()?;
+        let (mut lsp_catalog, lsp_servers) = crate::lsp::catalog()?;
 
         let mut shared = toml::Value::Table(builtin.remove(DEFAULT_LANGUAGE).unwrap_or_default());
         if let Some(user_default) = default_user {
@@ -309,9 +309,15 @@ impl Languages {
                 rule.highlights = Some(base.join(path));
             }
             rule.lsp = match options.lsp {
-                Some(overrides) if catalog_lsp.is_some() || overrides.has_command() => Some(
-                    crate::lsp::ServerConfig::with_override(catalog_lsp, overrides, &name, base)?,
-                ),
+                Some(overrides) if catalog_lsp.is_some() || overrides.has_servers() => {
+                    Some(crate::lsp::ServerConfig::with_override(
+                        catalog_lsp,
+                        overrides,
+                        &name,
+                        base,
+                        &lsp_servers,
+                    )?)
+                }
                 _ => catalog_lsp,
             };
             if let Some(formatter) = &mut options.formatter {

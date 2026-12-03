@@ -10,7 +10,7 @@ use std::{
 };
 
 pub struct Transport {
-    child: Child,
+    child: Option<Child>,
     output: Sender<Value>,
     pub input: Receiver<Result<Value, String>>,
 }
@@ -61,10 +61,25 @@ impl Transport {
             }
         });
         Ok(Self {
-            child,
+            child: Some(child),
             output,
             input,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn dummy() -> (Self, Sender<Result<Value, String>>, Receiver<Value>) {
+        let (in_tx, input) = mpsc::channel();
+        let (output, out_rx) = mpsc::channel();
+        (
+            Self {
+                child: None,
+                output,
+                input,
+            },
+            in_tx,
+            out_rx,
+        )
     }
 
     pub fn send(&self, message: Value) -> bool {
@@ -72,9 +87,12 @@ impl Transport {
     }
 
     pub fn wait_for_exit(&mut self) {
+        let Some(child) = self.child.as_mut() else {
+            return;
+        };
         let deadline = Instant::now() + Duration::from_millis(100);
         while Instant::now() < deadline {
-            if self.child.try_wait().is_ok_and(|status| status.is_some()) {
+            if child.try_wait().is_ok_and(|status| status.is_some()) {
                 return;
             }
             thread::sleep(Duration::from_millis(5));
@@ -84,10 +102,12 @@ impl Transport {
 
 impl Drop for Transport {
     fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
+        if let Some(child) = self.child.as_mut() {
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
         }
-        let _ = self.child.wait();
     }
 }
 

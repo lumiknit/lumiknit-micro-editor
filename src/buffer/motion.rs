@@ -122,7 +122,7 @@ impl Buffer {
     }
 
     /// The indentation found in the text when the file was loaded.
-    pub fn detected_indentation(&self) -> Indentation {
+    pub fn detected_indentation(&self) -> Option<DetectedIndent> {
         self.detected_indent
     }
 
@@ -131,8 +131,12 @@ impl Buffer {
         self.crlf
     }
 
-    pub fn configure_editing(&mut self, options: EditingOptions) {
-        self.editing = options.resolve(self.detected_indent);
+    pub fn configure_editing(&mut self, options: EditingOptions, auto_detect_indent: bool) {
+        self.editing = options
+            .clone()
+            .resolve(self.detected_indent, auto_detect_indent);
+        self.options = options;
+        self.auto_detect_indent = auto_detect_indent;
         self.goal_columns.clear();
     }
 
@@ -142,7 +146,12 @@ impl Buffer {
         self.text.line_to_char(line) + offset_at_column(content, self.tab_width(), goal)
     }
 
-    pub(super) fn destination(&self, position: usize, direction: Direction, goal: Option<usize>) -> usize {
+    pub(super) fn destination(
+        &self,
+        position: usize,
+        direction: Direction,
+        goal: Option<usize>,
+    ) -> usize {
         let line = self.text.char_to_line(position);
         match direction {
             Direction::Left => self.grapheme_step(position, false),

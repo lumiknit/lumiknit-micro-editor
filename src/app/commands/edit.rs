@@ -11,6 +11,8 @@ use crate::{
         input::{InputAction, TextAction},
     },
 };
+use ropey::Rope;
+use std::path::{Path, PathBuf};
 
 /// How an indent is named in messages and pickers, such as `Tabs` or `Spaces: 4`.
 fn indent_label(indent: Indentation) -> String {
@@ -84,6 +86,76 @@ fn copy_or_cut(app: &mut App, cut: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Returns the 1-based line number and 1-based char index on that line for `offset`.
+fn one_based_pos(text: &Rope, offset: usize) -> (usize, usize) {
+    let line = text.char_to_line(offset);
+    let col = offset - text.line_to_char(line);
+    (line + 1, col + 1)
+}
+
+/// Returns `path` relative to `cwd` when it lies inside `cwd`, otherwise `path` unchanged.
+fn relative_or_absolute_path(path: &Path, cwd: Option<&Path>) -> PathBuf {
+    let Some(cwd) = cwd else {
+        return path.to_path_buf();
+    };
+    if let Ok(rel) = path.strip_prefix(cwd)
+        && !rel.as_os_str().is_empty()
+    {
+        return rel.to_path_buf();
+    }
+    if let Ok(canonical_cwd) = std::fs::canonicalize(cwd)
+        && let Ok(rel) = path.strip_prefix(&canonical_cwd)
+        && !rel.as_os_str().is_empty()
+    {
+        return rel.to_path_buf();
+    }
+    path.to_path_buf()
+}
+
+/// Formats `buffer`'s cursors and selections in document order as
+/// `[<path>:]<line>:<col>[..<end_line>:<end_col>]`, joined with `,`.
+fn format_buffer_positions(buffer: &Buffer, cwd: Option<&Path>) -> String {
+    let prefix = buffer.path.as_deref().map(|path| {
+        relative_or_absolute_path(path, cwd)
+            .to_string_lossy()
+            .into_owned()
+    });
+    let text = buffer.text();
+    let mut ranges: Vec<_> = buffer
+        .selections()
+        .iter()
+        .copied()
+        .map(Selection::range)
+        .collect();
+    ranges.sort_unstable_by_key(|range| (range.start, range.end));
+    ranges
+        .into_iter()
+        .map(|range| {
+            let (start_line, start_col) = one_based_pos(text, range.start);
+            let loc = if range.is_empty() {
+                format!("{start_line}:{start_col}")
+            } else {
+                let (end_line, end_col) = one_based_pos(text, range.end);
+                format!("{start_line}:{start_col}..{end_line}:{end_col}")
+            };
+            match &prefix {
+                Some(path) => format!("{path}:{loc}"),
+                None => loc,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// `edit:copy_pos`: copies the buffer path and cursor or selection positions to the clipboard.
+fn copy_pos(app: &mut App) -> Result<(), String> {
+    let cwd = std::env::current_dir().ok();
+    let formatted = format_buffer_positions(app.buffer(), cwd.as_deref());
+    app.clipboard.set(formatted.clone());
+    app.info(format!("Copied {formatted}"));
+    Ok(())
+}
+
 pub const COMMANDS: &[Def] = &[
     Def {
         id: "edit:undo",
@@ -108,6 +180,12 @@ pub const COMMANDS: &[Def] = &[
         input: Some(InputAction::Text(TextAction::Copy)),
         run: |app| copy_or_cut(app, false),
         behavior: [Some("Copy cursor lines"), Some("Copy selected ranges")],
+        ..PLAIN
+    },
+    Def {
+        id: "edit:copy_pos",
+        run: copy_pos,
+        behavior: [Some("Copy cursor position"), Some("Copy selection range")],
         ..PLAIN
     },
     Def {
@@ -402,3 +480,6 @@ pub const COMMANDS: &[Def] = &[
         ..PLAIN
     },
 ];
+
+#[cfg(test)]
+mod tests;

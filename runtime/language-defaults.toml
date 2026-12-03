@@ -4,8 +4,8 @@
 # the user's [languages.default], this file's [NAME], the user's [languages.NAME].
 # Arrays such as auto_pairs replace the earlier value instead of merging with it.
 #
-# indent_style: auto | tabs | spaces. Unset means spaces with tab_size 4.
-# tab_size: positive display and indentation width. Unset keeps the detected width in auto mode.
+# indent_style: tabs | spaces. Preferred/fallback style when [editor].auto_detect_indent is false or no indentation is detected. Unset means spaces.
+# tab_size: positive display and indentation width. Used for tabs, spaces fallback, and when [editor].auto_detect_indent is false (default 4).
 # auto_pairs: array of two-character pairs. [] disables pairing.
 # comment: line comment token, toggled by edit:toggle_comment.
 # block_comment: [open, close] delimiters, used when the language has no comment token.

@@ -83,6 +83,47 @@ impl Capabilities {
             execute_command: result["executeCommandProvider"].is_object(),
         }
     }
+
+    pub(super) fn summary(&self) -> Vec<&'static str> {
+        let mut list = Vec::new();
+        if self.hover {
+            list.push("hover");
+        }
+        if self.completion {
+            list.push("completion");
+        }
+        if self.signature_help {
+            list.push("signature help");
+        }
+        if self.definition {
+            list.push("definition");
+        }
+        if self.declaration {
+            list.push("declaration");
+        }
+        if self.type_definition {
+            list.push("type definition");
+        }
+        if self.implementation {
+            list.push("implementation");
+        }
+        if self.references {
+            list.push("references");
+        }
+        if self.rename {
+            list.push("rename");
+        }
+        if self.code_action {
+            list.push("code action");
+        }
+        if self.formatting {
+            list.push("formatting");
+        }
+        if self.document_symbol {
+            list.push("symbols");
+        }
+        list
+    }
 }
 
 fn provides(value: &Value) -> bool {
@@ -101,6 +142,7 @@ pub(super) struct Server {
     /// Work-done progress reports that have begun and not ended, by token. The value is the
     /// title shown while the work runs.
     pub(super) progress: std::collections::BTreeMap<String, String>,
+    pub(super) last_error: Option<String>,
 }
 
 impl Server {
@@ -186,7 +228,39 @@ impl Server {
             next_id: 1,
             started: Instant::now(),
             progress: std::collections::BTreeMap::new(),
+            last_error: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(
+        root: PathBuf,
+        name: &str,
+    ) -> (
+        Self,
+        std::sync::mpsc::Sender<Result<Value, String>>,
+        std::sync::mpsc::Receiver<Value>,
+    ) {
+        let (transport, in_tx, out_rx) = Transport::dummy();
+        let profile = Rc::new(ServerProfile {
+            name: name.to_owned(),
+            command: vec![name.to_owned()],
+            environment: std::collections::BTreeMap::new(),
+            options: Value::Null,
+        });
+        let server = Self {
+            root,
+            profile,
+            folder: Value::Null,
+            transport: Some(transport),
+            capabilities: None,
+            requests: HashMap::new(),
+            next_id: 1,
+            started: Instant::now(),
+            progress: std::collections::BTreeMap::new(),
+            last_error: None,
+        };
+        (server, in_tx, out_rx)
     }
 
     pub(super) fn notify(&self, method: &str, params: Value) {

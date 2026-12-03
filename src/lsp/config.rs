@@ -8,7 +8,7 @@ use std::{
     rc::Rc,
 };
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, PartialEq)]
 pub struct ServerProfile {
     #[serde(skip)]
     pub name: String,
@@ -19,18 +19,53 @@ pub struct ServerProfile {
     pub options: Value,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum ServerOverride {
+    Single(ServerTableOverride),
+    Multiple(Vec<ServerItemOverride>),
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct ServerOverride {
+pub struct ServerTableOverride {
     enabled: Option<bool>,
     command: Option<Vec<String>>,
+    name: Option<String>,
+    servers: Option<Vec<ServerItemOverride>>,
     root_markers: Option<Vec<String>>,
+    environment: Option<BTreeMap<String, String>>,
+    options: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum ServerItemOverride {
+    Name(String),
+    Table(ServerEntryOverride),
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerEntryOverride {
+    enabled: Option<bool>,
+    name: Option<String>,
+    command: Option<Vec<String>>,
+    root_markers: Option<Vec<String>>,
+    environment: Option<BTreeMap<String, String>>,
+    options: Option<Value>,
 }
 
 impl ServerOverride {
-    /// Whether the override names a server command, so it can start a server of its own.
-    pub fn has_command(&self) -> bool {
-        self.command.is_some()
+    /// Whether the override names at least one server (or an explicit server list),
+    /// so it can configure a language without a catalog entry.
+    pub fn has_servers(&self) -> bool {
+        match self {
+            Self::Single(table) => {
+                table.command.is_some() || table.name.is_some() || table.servers.is_some()
+            }
+            Self::Multiple(_) => true,
+        }
     }
 }
 
@@ -39,6 +74,7 @@ pub struct ServerConfig {
     pub configured: bool,
     pub language_id: String,
     pub servers: Vec<Rc<ServerProfile>>,
+    slots: Vec<Vec<Rc<ServerProfile>>>,
     root_markers: Vec<String>,
 }
 
@@ -49,13 +85,35 @@ struct Catalog {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum CatalogServers {
+    /// A single server slot with a fallback list of candidate server names.
+    SingleSlot(Vec<String>),
+    /// Multiple simultaneous server slots, each either one server or a fallback chain.
+    MultiSlot(Vec<CatalogSlot>),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CatalogSlot {
+    Single(String),
+    Fallback(Vec<String>),
+}
+
+#[derive(Deserialize)]
 struct Language {
-    servers: Vec<String>,
+    servers: CatalogServers,
     roots: Vec<String>,
     language_id: String,
 }
 
-pub fn defaults() -> Result<BTreeMap<String, ServerConfig>, String> {
+pub fn catalog() -> Result<
+    (
+        BTreeMap<String, ServerConfig>,
+        BTreeMap<String, Rc<ServerProfile>>,
+    ),
+    String,
+> {
     let catalog: Catalog = serde_json::from_str(include_str!("../../runtime/lsp.json"))
         .map_err(|error| format!("Default LSP catalog: {error}"))?;
     let servers: BTreeMap<_, _> = catalog
@@ -71,19 +129,54 @@ pub fn defaults() -> Result<BTreeMap<String, ServerConfig>, String> {
             Ok((name, Rc::new(server)))
         })
         .collect::<Result<_, String>>()?;
-    catalog
+    let lookup = |language: &str, server: &str| {
+        servers.get(server).cloned().ok_or_else(|| {
+            format!("Default LSP catalog: {language} references unknown server {server}")
+        })
+    };
+    let languages = catalog
         .languages
         .into_iter()
         .map(|(name, language)| {
-            let profiles = language
-                .servers
-                .iter()
-                .map(|server| {
-                    servers.get(server).cloned().ok_or_else(|| {
-                        format!("Default LSP catalog: {name} references unknown server {server}")
-                    })
-                })
-                .collect::<Result<_, _>>()?;
+            let slots: Vec<Vec<Rc<ServerProfile>>> = match language.servers {
+                CatalogServers::SingleSlot(candidates) => {
+                    if candidates.is_empty() {
+                        return Err(format!(
+                            "Default LSP catalog: {name} needs at least one server"
+                        ));
+                    }
+                    vec![
+                        candidates
+                            .iter()
+                            .map(|server| lookup(&name, server))
+                            .collect::<Result<_, _>>()?,
+                    ]
+                }
+                CatalogServers::MultiSlot(slot_defs) => {
+                    if slot_defs.is_empty() {
+                        return Err(format!(
+                            "Default LSP catalog: {name} needs at least one server"
+                        ));
+                    }
+                    slot_defs
+                        .into_iter()
+                        .map(|slot| match slot {
+                            CatalogSlot::Single(server) => Ok(vec![lookup(&name, &server)?]),
+                            CatalogSlot::Fallback(candidates) => {
+                                if candidates.is_empty() {
+                                    return Err(format!(
+                                        "Default LSP catalog: {name} has an empty server slot"
+                                    ));
+                                }
+                                candidates
+                                    .iter()
+                                    .map(|server| lookup(&name, server))
+                                    .collect()
+                            }
+                        })
+                        .collect::<Result<_, String>>()?
+                }
+            };
             let mut roots = language.roots;
             if name == "rust" && !roots.iter().any(|marker| marker == "rust-project.json") {
                 roots.push("rust-project.json".into());
@@ -91,64 +184,152 @@ pub fn defaults() -> Result<BTreeMap<String, ServerConfig>, String> {
             if !roots.iter().any(|marker| marker == ".git") {
                 roots.push(".git".into());
             }
+            let flat: Vec<Rc<ServerProfile>> = slots.iter().flatten().cloned().collect();
             Ok((
                 name,
                 ServerConfig {
                     enabled: true,
                     configured: false,
                     language_id: language.language_id,
-                    servers: profiles,
+                    servers: flat,
+                    slots,
                     root_markers: roots,
                 },
             ))
         })
-        .collect()
+        .collect::<Result<_, String>>()?;
+    Ok((languages, servers))
+}
+
+#[cfg(test)]
+pub fn defaults() -> Result<BTreeMap<String, ServerConfig>, String> {
+    catalog().map(|(languages, _)| languages)
 }
 
 impl ServerConfig {
     pub fn root_markers(&self) -> &[String] {
         &self.root_markers
     }
+
+    pub fn slots(&self) -> &[Vec<Rc<ServerProfile>>] {
+        &self.slots
+    }
+
+    fn set_slots(&mut self, slots: Vec<Vec<Rc<ServerProfile>>>) {
+        self.servers = slots.iter().flatten().cloned().collect();
+        self.slots = slots;
+    }
+
     pub fn with_override(
         previous: Option<Self>,
         overrides: ServerOverride,
         language: &str,
         base: &Path,
+        catalog_servers: &BTreeMap<String, Rc<ServerProfile>>,
     ) -> Result<Self, String> {
         let mut config = previous.unwrap_or_else(|| Self {
             enabled: true,
             configured: false,
             language_id: language.to_owned(),
             servers: Vec::new(),
+            slots: Vec::new(),
             root_markers: vec![".git".into()],
         });
         config.configured = true;
-        if let Some(enabled) = overrides.enabled {
-            config.enabled = enabled;
-        }
-        if let Some(markers) = overrides.root_markers {
-            config.root_markers = markers;
-        }
-        if let Some(mut command) = overrides.command {
-            let executable = command
-                .first_mut()
-                .filter(|first| !first.is_empty())
-                .ok_or_else(|| format!("Language {language}: lsp.command needs an executable"))?;
-            let path = Path::new(executable);
-            if path.is_relative() && path.components().count() > 1 {
-                *executable = std::path::absolute(base.join(path))
-                    .map_err(|error| error.to_string())?
-                    .to_string_lossy()
-                    .into_owned();
+        match overrides {
+            ServerOverride::Single(table) => {
+                if let Some(enabled) = table.enabled {
+                    config.enabled = enabled;
+                }
+                if let Some(markers) = table.root_markers {
+                    config.root_markers = markers;
+                }
+                if table.servers.is_some() && (table.command.is_some() || table.name.is_some()) {
+                    return Err(format!(
+                        "Language {language}: specify either lsp.servers or lsp.command/name, not both"
+                    ));
+                }
+                if table.command.is_some() && table.name.is_some() {
+                    return Err(format!(
+                        "Language {language}: specify either lsp.command or lsp.name, not both"
+                    ));
+                }
+                if let Some(command) = table.command {
+                    let profile = apply_profile_overrides(
+                        profile_from_command(command, language, base)?,
+                        table.environment,
+                        table.options,
+                    );
+                    config.set_slots(vec![vec![profile]]);
+                } else if let Some(name) = table.name {
+                    let profile = apply_profile_overrides(
+                        profile_from_name(&name, language, catalog_servers)?,
+                        table.environment,
+                        table.options,
+                    );
+                    config.set_slots(vec![vec![profile]]);
+                } else if let Some(items) = table.servers {
+                    let (mut slots, markers) =
+                        resolve_items(items, language, base, catalog_servers)?;
+                    if table.environment.is_some() || table.options.is_some() {
+                        slots = slots
+                            .into_iter()
+                            .map(|slot| {
+                                slot.into_iter()
+                                    .map(|profile| {
+                                        apply_profile_overrides(
+                                            profile,
+                                            table.environment.clone(),
+                                            table.options.clone(),
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .collect();
+                    }
+                    if let Some(markers) = markers {
+                        config.root_markers = markers;
+                    }
+                    if slots.is_empty() {
+                        if table.enabled == Some(true) {
+                            return Err(format!(
+                                "Language {language}: lsp requires at least one enabled server"
+                            ));
+                        }
+                        config.enabled = false;
+                    }
+                    config.set_slots(slots);
+                } else if table.environment.is_some() || table.options.is_some() {
+                    let slots = config
+                        .slots
+                        .iter()
+                        .map(|slot| {
+                            slot.iter()
+                                .map(|profile| {
+                                    apply_profile_overrides(
+                                        profile.clone(),
+                                        table.environment.clone(),
+                                        table.options.clone(),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    config.set_slots(slots);
+                }
             }
-            config.servers = vec![Rc::new(ServerProfile {
-                name: executable.clone(),
-                command,
-                environment: BTreeMap::new(),
-                options: Value::Null,
-            })];
+            ServerOverride::Multiple(items) => {
+                let (slots, markers) = resolve_items(items, language, base, catalog_servers)?;
+                if let Some(markers) = markers {
+                    config.root_markers = markers;
+                }
+                if slots.is_empty() {
+                    config.enabled = false;
+                }
+                config.set_slots(slots);
+            }
         }
-        if config.enabled && config.servers.is_empty() {
+        if config.enabled && config.slots.is_empty() {
             return Err(format!(
                 "Language {language}: lsp.command needs an executable"
             ));
@@ -168,6 +349,127 @@ impl ServerConfig {
         }
         (directory, None)
     }
+}
+
+fn profile_from_command(
+    mut command: Vec<String>,
+    language: &str,
+    base: &Path,
+) -> Result<Rc<ServerProfile>, String> {
+    let executable = command
+        .first_mut()
+        .filter(|first| !first.is_empty())
+        .ok_or_else(|| format!("Language {language}: lsp.command needs an executable"))?;
+    let path = Path::new(executable);
+    if path.is_relative() && path.components().count() > 1 {
+        *executable = std::path::absolute(base.join(path))
+            .map_err(|error| error.to_string())?
+            .to_string_lossy()
+            .into_owned();
+    }
+    Ok(Rc::new(ServerProfile {
+        name: executable.clone(),
+        command,
+        environment: BTreeMap::new(),
+        options: Value::Null,
+    }))
+}
+
+fn merge_json(base: Value, overlay: Value) -> Value {
+    match (base, overlay) {
+        (Value::Object(mut base_map), Value::Object(overlay_map)) => {
+            for (key, value) in overlay_map {
+                let merged = match base_map.remove(&key) {
+                    Some(existing) => merge_json(existing, value),
+                    None => value,
+                };
+                base_map.insert(key, merged);
+            }
+            Value::Object(base_map)
+        }
+        (_, overlay) => overlay,
+    }
+}
+
+fn apply_profile_overrides(
+    profile: Rc<ServerProfile>,
+    environment: Option<BTreeMap<String, String>>,
+    options: Option<Value>,
+) -> Rc<ServerProfile> {
+    if environment.is_none() && options.is_none() {
+        return profile;
+    }
+    let mut updated = (*profile).clone();
+    if let Some(env_overrides) = environment {
+        updated.environment.extend(env_overrides);
+    }
+    if let Some(opt_overrides) = options {
+        updated.options = merge_json(updated.options, opt_overrides);
+    }
+    Rc::new(updated)
+}
+
+fn profile_from_name(
+    name: &str,
+    language: &str,
+    catalog_servers: &BTreeMap<String, Rc<ServerProfile>>,
+) -> Result<Rc<ServerProfile>, String> {
+    catalog_servers
+        .get(name)
+        .cloned()
+        .ok_or_else(|| format!("Language {language}: unknown LSP server {name}"))
+}
+
+fn resolve_items(
+    items: Vec<ServerItemOverride>,
+    language: &str,
+    base: &Path,
+    catalog_servers: &BTreeMap<String, Rc<ServerProfile>>,
+) -> Result<(Vec<Vec<Rc<ServerProfile>>>, Option<Vec<String>>), String> {
+    if items.is_empty() {
+        return Err(format!(
+            "Language {language}: lsp requires at least one server"
+        ));
+    }
+    let mut slots = Vec::new();
+    let mut markers: Option<Vec<String>> = None;
+    for item in items {
+        match item {
+            ServerItemOverride::Name(name) => {
+                slots.push(vec![profile_from_name(&name, language, catalog_servers)?]);
+            }
+            ServerItemOverride::Table(entry) => {
+                let profile = match (entry.command, entry.name) {
+                    (Some(_), Some(_)) => {
+                        return Err(format!(
+                            "Language {language}: specify either command or name, not both"
+                        ));
+                    }
+                    (None, None) => {
+                        return Err(format!(
+                            "Language {language}: lsp server entry requires command or name"
+                        ));
+                    }
+                    (Some(command), None) => profile_from_command(command, language, base)?,
+                    (None, Some(name)) => profile_from_name(&name, language, catalog_servers)?,
+                };
+                if entry.enabled == Some(false) {
+                    continue;
+                }
+                let profile = apply_profile_overrides(profile, entry.environment, entry.options);
+                slots.push(vec![profile]);
+                if let Some(item_markers) = entry.root_markers {
+                    let target = markers.get_or_insert_with(Vec::new);
+                    for marker in item_markers {
+                        if !target.contains(&marker) {
+                            target.push(marker);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((slots, markers))
 }
 
 pub fn resolve_executable(command: &str, root: &Path) -> Result<PathBuf, String> {

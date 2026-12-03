@@ -107,6 +107,7 @@ pub struct EditorSettings {
     /// Save through a temporary file and rename it over the target. When false, every save
     /// rewrites the target in place.
     pub atomic_save: bool,
+    pub auto_detect_indent: bool,
 }
 
 /// The user file. Settings come from the merged default and user tables. The map

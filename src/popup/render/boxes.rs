@@ -1,5 +1,5 @@
-use super::*;
 use super::geometry::Geometry;
+use super::*;
 use crate::{popup::TAB_WIDTH, textutil::display_width, ui::screen::Style};
 
 /// A top or bottom edge of a box: `left`, a rule filling `width` cells, then `right`.
@@ -25,7 +25,12 @@ pub(super) fn push_title(lines: &mut Vec<Line>, geo: &Geometry, title: &str) {
 
 /// The query row of a list or prompt. `right` is drawn at the end of the row, such as the
 /// match count.
-pub(super) fn input_line(input: &LineInput, prefix: &str, right: Option<&str>, width: usize) -> Line {
+pub(super) fn input_line(
+    input: &LineInput,
+    prefix: &str,
+    right: Option<&str>,
+    width: usize,
+) -> Line {
     let right_cells = right.map_or(0, |text| display_width(text, TAB_WIDTH));
     let gap = if right_cells > 0 { 2 } else { 0 };
     let room = width.saturating_sub(display_width(prefix, TAB_WIDTH) + right_cells + gap);

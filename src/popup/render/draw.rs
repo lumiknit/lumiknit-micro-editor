@@ -1,5 +1,5 @@
-use super::*;
 use super::boxes::paint_input;
+use super::*;
 use crate::{popup::TAB_WIDTH, textutil::display_width, ui::screen::Style};
 use unicode_width::UnicodeWidthStr;
 

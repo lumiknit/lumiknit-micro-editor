@@ -158,15 +158,11 @@ impl App {
     }
 
     /// Lists code actions. Picking one applies its edit and runs its command.
-    pub(super) fn code_action_menu(
-        &mut self,
-        actions: Vec<CodeActionOrCommand>,
-        encoding: Encoding,
-    ) {
+    pub(super) fn code_action_menu(&mut self, actions: Vec<lsp::CodeActionEntry>) {
         let items = actions
             .into_iter()
-            .map(|action| {
-                let (label, detail) = match &action {
+            .map(|entry| {
+                let (label, detail) = match &entry.action {
                     CodeActionOrCommand::Command(command) => {
                         (command.title.clone(), Some("command".to_owned()))
                     }
@@ -185,7 +181,7 @@ impl App {
                     kind: None,
                     preview: None,
                     action: Box::new(move |app: &mut App| {
-                        app.run_code_action(action.clone(), encoding)
+                        app.run_code_action(entry.server, entry.action.clone(), entry.encoding)
                     }),
                 }
             })
@@ -197,11 +193,12 @@ impl App {
     /// server supports it. The resolved action comes back as an event.
     pub(super) fn run_code_action(
         &mut self,
+        server: lsp::ServerId,
         action: CodeActionOrCommand,
         encoding: Encoding,
     ) -> Result<(), String> {
         match action {
-            CodeActionOrCommand::Command(command) => self.run_command(&command),
+            CodeActionOrCommand::Command(command) => self.run_command(server, &command),
             CodeActionOrCommand::CodeAction(action) => {
                 if let Some(disabled) = &action.disabled {
                     return Err(format!("Code action unavailable: {}", disabled.reason));
@@ -209,13 +206,13 @@ impl App {
                 let path = self.require_path()?;
                 if action.edit.is_none()
                     && action.data.is_some()
-                    && self.lsp.supports_resolve(&path)
+                    && self.lsp.supports_resolve(server)
                 {
-                    self.lsp.resolve_code_action(&path, &action)?;
+                    self.lsp.resolve_code_action(&path, server, &action)?;
                     self.info("Resolving code action…");
                     return Ok(());
                 }
-                self.apply_code_action(action, encoding)
+                self.apply_code_action(server, action, encoding)
             }
         }
     }
@@ -223,6 +220,7 @@ impl App {
     /// Applies a code action's edit, then runs its command.
     pub(super) fn apply_code_action(
         &mut self,
+        server: lsp::ServerId,
         action: CodeAction,
         encoding: Encoding,
     ) -> Result<(), String> {
@@ -234,14 +232,14 @@ impl App {
             self.apply_changes(lsp::workspace_changes(edit), encoding)?;
         }
         if let Some(command) = &action.command {
-            self.run_command(command)?;
+            self.run_command(server, command)?;
         }
         Ok(())
     }
 
-    fn run_command(&mut self, command: &Command) -> Result<(), String> {
+    fn run_command(&mut self, server: lsp::ServerId, command: &Command) -> Result<(), String> {
         let path = self.require_path()?;
-        self.lsp.execute_command(&path, command)?;
+        self.lsp.execute_command(&path, server, command)?;
         self.info(format!("Running {}…", command.title));
         Ok(())
     }

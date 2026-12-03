@@ -27,7 +27,11 @@ impl App {
 
     /// Files that grep searches: the finder's files and open buffers, with the same
     /// hidden-file rule as the finder rows.
-    pub(in crate::app) fn grep_files(&self, root: Option<&Path>, targets: &[GotoTarget]) -> Vec<PathBuf> {
+    pub(in crate::app) fn grep_files(
+        &self,
+        root: Option<&Path>,
+        targets: &[GotoTarget],
+    ) -> Vec<PathBuf> {
         targets
             .iter()
             .filter_map(|target| {

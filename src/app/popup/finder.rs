@@ -3,7 +3,11 @@ use super::*;
 impl App {
     /// The line a finder row's preview centers on: the match of a grep row, or the line typed
     /// after a file in `file:LINE`.
-    pub(in crate::app) fn finder_target_line(&self, goto: Option<GotoInput>, row: &Row) -> Option<usize> {
+    pub(in crate::app) fn finder_target_line(
+        &self,
+        goto: Option<GotoInput>,
+        row: &Row,
+    ) -> Option<usize> {
         match goto? {
             GotoInput::Line { line, .. } => Some(line),
             GotoInput::Grep(_) => self.grep.matches.get(row.index).map(|found| found.line),
@@ -13,7 +17,12 @@ impl App {
 
     /// Rows of the finder, reused while the query, the hidden-files toggle, and the sources
     /// they list do not change.
-    pub(in crate::app) fn finder_rows(&self, list: &List, finder: &Finder, goto: GotoInput) -> Rc<[Row]> {
+    pub(in crate::app) fn finder_rows(
+        &self,
+        list: &List,
+        finder: &Finder,
+        goto: GotoInput,
+    ) -> Rc<[Row]> {
         let key = RowsKey {
             query: list.input.text().to_owned(),
             hidden: self.finder_hidden,

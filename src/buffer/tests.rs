@@ -139,11 +139,14 @@ fn enter_splits_pairs_with_the_configured_indentation_and_crlf() {
     let path = directory.path().join("test.go");
     fs::write(&path, "fn {\r\n  }\r\n").unwrap();
     let mut buffer = Buffer::new(Some(path)).unwrap();
-    buffer.configure_editing(EditingOptions {
-        indent_style: Some(IndentStyle::Tabs),
-        tab_size: Some(8.try_into().unwrap()),
-        ..EditingOptions::default()
-    });
+    buffer.configure_editing(
+        EditingOptions {
+            indent_style: Some(IndentStyle::Tabs),
+            tab_size: Some(8.try_into().unwrap()),
+            ..EditingOptions::default()
+        },
+        false,
+    );
     buffer.set_selections(vec![Selection::cursor(4)]);
     buffer.type_character('[', 10);
     let edit = buffer.enter(10, |_, _| true).unwrap();
@@ -185,10 +188,13 @@ fn indent_keeps_reverse_selection_and_excludes_the_following_crlf_line() {
 fn line_edits_deduplicate_cursors_and_unindent_mixed_whitespace_by_one_stop() {
     use crate::editing::IndentStyle;
     let mut buffer = Buffer::new(None).unwrap();
-    buffer.configure_editing(EditingOptions {
-        indent_style: Some(IndentStyle::Tabs),
-        ..EditingOptions::default()
-    });
+    buffer.configure_editing(
+        EditingOptions {
+            indent_style: Some(IndentStyle::Tabs),
+            ..EditingOptions::default()
+        },
+        true,
+    );
     buffer.type_text("  \talpha\n    \tbeta\n", Edit::Command, 0);
     buffer.set_selections(vec![
         Selection::cursor(4),
@@ -619,7 +625,7 @@ fn a_new_path_starts_clean_and_saving_into_a_missing_folder_is_an_error() {
 
 fn configured(text: &str, options: EditingOptions) -> Buffer {
     let mut buffer = buffer_with(text);
-    buffer.configure_editing(options);
+    buffer.configure_editing(options, true);
     buffer
 }
 
@@ -654,10 +660,13 @@ fn toggle_comment_mixed_lines_are_all_commented_and_cursors_share_one_step() {
     let path = dir.path().join("a.txt");
     fs::write(&path, "# a\r\nb\r\n").unwrap();
     let mut buffer = Buffer::new(Some(path)).unwrap();
-    buffer.configure_editing(EditingOptions {
-        comment: Some("#".into()),
-        ..EditingOptions::default()
-    });
+    buffer.configure_editing(
+        EditingOptions {
+            comment: Some("#".into()),
+            ..EditingOptions::default()
+        },
+        true,
+    );
     buffer.set_selections(vec![Selection::cursor(0), Selection::cursor(5)]);
     buffer.toggle_comment(10).unwrap();
     assert_eq!(buffer.text().to_string(), "# # a\r\n# b\r\n");
@@ -723,11 +732,14 @@ fn toggle_comment_does_nothing_without_comment_tokens() {
 #[test]
 fn save_hooks_trim_trailing_whitespace_and_add_a_final_newline_in_one_step() {
     let mut buffer = buffer_with("a  \n\tb\t\n  ");
-    buffer.configure_editing(EditingOptions {
-        trim_trailing_whitespace: Some(true),
-        ensure_final_newline: Some(true),
-        ..EditingOptions::default()
-    });
+    buffer.configure_editing(
+        EditingOptions {
+            trim_trailing_whitespace: Some(true),
+            ensure_final_newline: Some(true),
+            ..EditingOptions::default()
+        },
+        true,
+    );
     buffer.set_selections(vec![Selection::cursor(4)]);
     buffer.save_hooks(10).unwrap();
     assert_eq!(buffer.text().to_string(), "a\n\tb\n");
@@ -735,11 +747,14 @@ fn save_hooks_trim_trailing_whitespace_and_add_a_final_newline_in_one_step() {
     assert_eq!(buffer.text().to_string(), "a  \n\tb\t\n  ");
 
     let mut plain = buffer_with("a  ");
-    plain.configure_editing(EditingOptions {
-        trim_trailing_whitespace: Some(true),
-        ensure_final_newline: Some(true),
-        ..EditingOptions::default()
-    });
+    plain.configure_editing(
+        EditingOptions {
+            trim_trailing_whitespace: Some(true),
+            ensure_final_newline: Some(true),
+            ..EditingOptions::default()
+        },
+        true,
+    );
     plain.save_hooks(10).unwrap();
     assert_eq!(plain.text().to_string(), "a\n");
     // Already clean: nothing to change.
@@ -1080,4 +1095,240 @@ fn atomic_save_off_still_writes_through_a_symlink_to_its_target() {
             .is_symlink()
     );
     assert_eq!(fs::read_to_string(&target).unwrap(), "new old\n");
+}
+
+#[test]
+fn detect_indent_handles_markdown_lists_and_space_widths() {
+    use crate::editing::DetectedIndent;
+
+    let cases = [
+        // Markdown 2-space nested lists, blank lines, and headings.
+        (
+            "- item\n  - subitem\n  - subitem\n",
+            Some(DetectedIndent::Spaces(2)),
+        ),
+        (
+            "# Title\n\n- item 1\n  - sub 1\n    - deep\n- item 2\n  - sub 2\n",
+            Some(DetectedIndent::Spaces(2)),
+        ),
+        ("a\n  b\n  c\nd\n", Some(DetectedIndent::Spaces(2))),
+        ("a\n  b\n    c\nd\n", Some(DetectedIndent::Spaces(2))),
+        // 3, 4, and 8 space indentation.
+        (
+            "def f():\n   if a:\n      b()\n   c()\n",
+            Some(DetectedIndent::Spaces(3)),
+        ),
+        (
+            "fn main() {\n    if x {\n        y();\n    }\n}\n",
+            Some(DetectedIndent::Spaces(4)),
+        ),
+        ("a\n    b\n        c\nd\n", Some(DetectedIndent::Spaces(4))),
+        (
+            "rule:\n        cmd1\n                cmd2\n        cmd3\n",
+            Some(DetectedIndent::Spaces(8)),
+        ),
+    ];
+
+    for (text, expected) in cases {
+        let buffer = Buffer::from_input(text);
+        assert_eq!(buffer.detected_indentation(), expected, "text: {text:?}");
+    }
+}
+
+#[test]
+fn detect_indent_handles_comments_alignment_tabs_and_empty_files() {
+    use crate::editing::DetectedIndent;
+
+    // Empty and flat files yield None.
+    assert_eq!(Buffer::from_input("").detected_indentation(), None);
+    assert_eq!(
+        Buffer::from_input("one\ntwo\nthree\n").detected_indentation(),
+        None
+    );
+
+    // Single-space C block comments alone yield None and do not break 4-space or tab files.
+    assert_eq!(
+        Buffer::from_input("/*\n * comment\n */\n").detected_indentation(),
+        None
+    );
+    assert_eq!(
+        Buffer::from_input(
+            "/*\n * comment\n */\nint f() {\n    /*\n     * doc\n     */\n    if (a) {\n        b();\n    }\n}\n"
+        )
+        .detected_indentation(),
+        Some(DetectedIndent::Spaces(4))
+    );
+    assert_eq!(
+        Buffer::from_input("/*\n * doc\n * more\n */\n\treturn 0;\n").detected_indentation(),
+        Some(DetectedIndent::Tabs)
+    );
+
+    // Wrapped alignment in 4-space code does not trigger false 3-space or 7-space detection.
+    assert_eq!(
+        Buffer::from_input("def foo(aa,\n       bb):\n    x = 1\n    y = 2\n    z = 3\n")
+            .detected_indentation(),
+        Some(DetectedIndent::Spaces(4))
+    );
+
+    // Tabs vs spaces compare line counts rather than a single transition bucket.
+    assert_eq!(
+        Buffer::from_input("\ta\n\tb\n\tc\n    d\n").detected_indentation(),
+        Some(DetectedIndent::Tabs)
+    );
+    assert_eq!(
+        Buffer::from_input("    a\n    b\n    c\n\td\n").detected_indentation(),
+        Some(DetectedIndent::Spaces(4))
+    );
+}
+
+#[test]
+fn editing_options_resolve_detected_indent_against_language_defaults() {
+    use crate::editing::{DetectedIndent, IndentStyle};
+
+    // Detected spaces override language tab_size when auto-detection is enabled.
+    let mut two_spaces = Buffer::from_input("- item\n  - subitem\n");
+    two_spaces.configure_editing(
+        EditingOptions {
+            indent_style: Some(IndentStyle::Tabs),
+            tab_size: Some(8.try_into().unwrap()),
+            ..EditingOptions::default()
+        },
+        true,
+    );
+    assert_eq!(
+        two_spaces.indentation(),
+        Indentation {
+            tabs: false,
+            width: 2
+        }
+    );
+
+    // Detected tabs use the language's tab_size (or 4 when unset).
+    let mut tab_buffer = Buffer::from_input("func main() {\n\treturn\n}\n");
+    tab_buffer.configure_editing(
+        EditingOptions {
+            indent_style: Some(IndentStyle::Spaces),
+            tab_size: Some(8.try_into().unwrap()),
+            ..EditingOptions::default()
+        },
+        true,
+    );
+    assert_eq!(
+        tab_buffer.indentation(),
+        Indentation {
+            tabs: true,
+            width: 8
+        }
+    );
+    tab_buffer.configure_editing(EditingOptions::default(), true);
+    assert_eq!(
+        tab_buffer.indentation(),
+        Indentation {
+            tabs: true,
+            width: 4
+        }
+    );
+
+    // Unindented files fall back to the language's indent_style and tab_size (or 4).
+    let mut empty = Buffer::from_input("package main\n");
+    empty.configure_editing(
+        EditingOptions {
+            indent_style: Some(IndentStyle::Tabs),
+            tab_size: Some(8.try_into().unwrap()),
+            ..EditingOptions::default()
+        },
+        true,
+    );
+    assert_eq!(
+        empty.indentation(),
+        Indentation {
+            tabs: true,
+            width: 8
+        }
+    );
+    empty.configure_editing(EditingOptions::default(), true);
+    assert_eq!(
+        empty.indentation(),
+        Indentation {
+            tabs: false,
+            width: 4
+        }
+    );
+
+    // auto_detect_indent = false ignores detected indentation.
+    two_spaces.configure_editing(
+        EditingOptions {
+            indent_style: Some(IndentStyle::Tabs),
+            tab_size: Some(8.try_into().unwrap()),
+            ..EditingOptions::default()
+        },
+        false,
+    );
+    assert_eq!(
+        two_spaces.detected_indentation(),
+        Some(DetectedIndent::Spaces(2))
+    );
+    assert_eq!(
+        two_spaces.indentation(),
+        Indentation {
+            tabs: true,
+            width: 8
+        }
+    );
+}
+
+#[test]
+fn adopt_disk_text_updates_detected_and_resolved_indentation() {
+    use crate::editing::{DetectedIndent, IndentStyle};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample.txt");
+    fs::write(&path, "a\n    b\n    c\n").unwrap();
+    let mut buffer = Buffer::new(Some(path.clone())).unwrap();
+    buffer.configure_editing(
+        EditingOptions {
+            indent_style: Some(IndentStyle::Spaces),
+            tab_size: Some(4.try_into().unwrap()),
+            ..EditingOptions::default()
+        },
+        true,
+    );
+    assert_eq!(
+        buffer.detected_indentation(),
+        Some(DetectedIndent::Spaces(4))
+    );
+    assert_eq!(
+        buffer.indentation(),
+        Indentation {
+            tabs: false,
+            width: 4
+        }
+    );
+
+    fs::write(&path, "- item\n  - sub\n  - sub2\n").unwrap();
+    let fresh = Buffer::reload(&path, encoding_rs::UTF_8).unwrap();
+    buffer.adopt_disk_text(fresh, 10).unwrap();
+    assert_eq!(
+        buffer.detected_indentation(),
+        Some(DetectedIndent::Spaces(2))
+    );
+    assert_eq!(
+        buffer.indentation(),
+        Indentation {
+            tabs: false,
+            width: 2
+        }
+    );
+
+    fs::write(&path, "main:\n\techo ok\n").unwrap();
+    let fresh = Buffer::reload(&path, encoding_rs::UTF_8).unwrap();
+    buffer.adopt_disk_text(fresh, 10).unwrap();
+    assert_eq!(buffer.detected_indentation(), Some(DetectedIndent::Tabs));
+    assert_eq!(
+        buffer.indentation(),
+        Indentation {
+            tabs: true,
+            width: 4
+        }
+    );
 }

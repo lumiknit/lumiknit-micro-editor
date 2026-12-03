@@ -64,8 +64,7 @@ fn incrementally_replays_multicursor_edits_and_undo_in_protocol_order() {
     );
     assert_eq!(replay(original.clone(), &changes), updated);
     let undo = buffer.history(false).unwrap();
-    let undo_changes =
-        Positions::of(Encoding::Utf16, &undo.before).changes(&undo, buffer.text());
+    let undo_changes = Positions::of(Encoding::Utf16, &undo.before).changes(&undo, buffer.text());
     assert_eq!(replay(updated, &undo_changes), original);
 }
 

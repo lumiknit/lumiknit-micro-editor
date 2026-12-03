@@ -512,18 +512,23 @@ fn server_status(server: Option<&ServerConfig>, directory: &Path) -> String {
         return "disabled".into();
     }
     let (root, _) = server.root(directory);
-    server
-        .servers
+    let installed: Vec<String> = server
+        .slots()
         .iter()
-        .find_map(|profile| {
-            lsp::resolve_executable(&profile.command[0], root)
-                .ok()
-                .map(|path| format!("{}: installed ({})", profile.name, path.display()))
+        .filter_map(|slot| {
+            slot.iter().find_map(|profile| {
+                lsp::resolve_executable(&profile.command[0], root)
+                    .ok()
+                    .map(|path| format!("{}: installed ({})", profile.name, path.display()))
+            })
         })
-        .unwrap_or_else(|| {
-            let names: Vec<&str> = server.servers.iter().map(|p| p.name.as_str()).collect();
-            format!("missing ({})", names.join(", "))
-        })
+        .collect();
+    if !installed.is_empty() {
+        installed.join(", ")
+    } else {
+        let names: Vec<&str> = server.servers.iter().map(|p| p.name.as_str()).collect();
+        format!("missing ({})", names.join(", "))
+    }
 }
 
 fn formatter_status(formatter: Option<&FormatterConfig>, directory: &Path) -> String {
@@ -603,7 +608,6 @@ fn language_defaults(name: &str) -> Result<String, Error> {
     }
     let editing = &rule.editing;
     let style = match editing.indent_style.unwrap_or(IndentStyle::Spaces) {
-        IndentStyle::Auto => "auto",
         IndentStyle::Tabs => "tabs",
         IndentStyle::Spaces => "spaces",
     };
@@ -640,17 +644,36 @@ fn language_defaults(name: &str) -> Result<String, Error> {
             "root_markers = {}",
             toml::Value::try_from(server.root_markers())?
         )?;
-        writeln!(
-            output,
-            "# First installed candidate wins. Setting command replaces the candidates."
-        )?;
-        for profile in &server.servers {
+        let slots = server.slots();
+        if slots.len() > 1 {
             writeln!(
                 output,
-                "# {}: {}",
-                profile.name,
-                toml::Value::try_from(&profile.command)?
+                "# Multiple slots run concurrently; within each slot, the first installed candidate wins."
             )?;
+            for (index, slot) in slots.iter().enumerate() {
+                writeln!(output, "# slot {}:", index + 1)?;
+                for profile in slot {
+                    writeln!(
+                        output,
+                        "#   {}: {}",
+                        profile.name,
+                        toml::Value::try_from(&profile.command)?
+                    )?;
+                }
+            }
+        } else {
+            writeln!(
+                output,
+                "# First installed candidate wins. Setting command or lsp = [...] replaces the candidates."
+            )?;
+            for profile in &server.servers {
+                writeln!(
+                    output,
+                    "# {}: {}",
+                    profile.name,
+                    toml::Value::try_from(&profile.command)?
+                )?;
+            }
         }
     } else {
         writeln!(output, "\n# No built-in language server.")?;

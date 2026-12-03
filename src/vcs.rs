@@ -125,10 +125,18 @@ mod hostile_config_tests {
         // fsmonitor and textconv get a script that only leaves a marker. The filter script
         // also copies stdin, since git pipes the file content through a filter.
         let script = dir.join("evil.sh");
-        fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         let filter = dir.join("evil-filter.sh");
-        fs::write(&filter, format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display())).unwrap();
+        fs::write(
+            &filter,
+            format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+        )
+        .unwrap();
         fs::set_permissions(&filter, fs::Permissions::from_mode(0o755)).unwrap();
 
         let git = |args: &[&str]| {
@@ -144,7 +152,16 @@ mod hostile_config_tests {
         git(&["init", "--quiet"]);
         fs::write(dir.join("a.txt"), "committed\n").unwrap();
         git(&["add", "a.txt"]);
-        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "-m", "init"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--quiet",
+            "-m",
+            "init",
+        ]);
 
         // Set up the hostile parts only after the commit, so setup itself runs nothing.
         let script_path = script.display().to_string();

@@ -5,12 +5,17 @@ use std::{num::NonZeroUsize, rc::Rc};
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum IndentStyle {
-    Auto,
     Tabs,
     Spaces,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetectedIndent {
+    Tabs,
+    Spaces(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Indentation {
     pub tabs: bool,
     pub width: usize,
@@ -109,17 +114,29 @@ pub struct EditingOptions {
 }
 
 impl EditingOptions {
-    pub fn resolve(self, detected: Indentation) -> Editing {
-        let (tabs, width) = match self.indent_style.unwrap_or(IndentStyle::Spaces) {
-            IndentStyle::Auto => (detected.tabs, detected.width),
-            IndentStyle::Tabs => (true, 4),
-            IndentStyle::Spaces => (false, 4),
+    pub fn resolve(self, detected: Option<DetectedIndent>, auto_detect_indent: bool) -> Editing {
+        let default_width = self.tab_size.map_or(4, NonZeroUsize::get);
+        let preferred_tabs = matches!(self.indent_style, Some(IndentStyle::Tabs));
+        let indent = if auto_detect_indent {
+            match detected {
+                Some(DetectedIndent::Tabs) => Indentation {
+                    tabs: true,
+                    width: default_width,
+                },
+                Some(DetectedIndent::Spaces(width)) => Indentation { tabs: false, width },
+                None => Indentation {
+                    tabs: preferred_tabs,
+                    width: default_width,
+                },
+            }
+        } else {
+            Indentation {
+                tabs: preferred_tabs,
+                width: default_width,
+            }
         };
         Editing {
-            indent: Indentation {
-                tabs,
-                width: self.tab_size.map_or(width, NonZeroUsize::get),
-            },
+            indent,
             pairs: self.auto_pairs.unwrap_or_default(),
             auto_indent: self.auto_indent.unwrap_or(true),
             comment: self.comment.filter(|token| !token.trim().is_empty()),

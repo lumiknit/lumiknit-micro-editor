@@ -554,7 +554,7 @@ If `config.toml` has any error (a syntax error, an unknown key, a bad value, or 
 binding), lu shows an error notification and starts with the built-in defaults only. The
 whole file is ignored until it is fixed and lu restarts.
 
-`[editor]` holds `undo_limit` and `atomic_save`. `atomic_save` (default `true`) saves through
+`[editor]` holds `undo_limit`, `atomic_save`, and `auto_detect_indent`. `atomic_save` (default `true`) saves through
 a temporary file that is renamed over the target, so a crash never leaves a half-written file.
 The save falls back to writing the file in place when a rename would lose something: a hard
 link, an owner that cannot be kept, or a folder that does not allow a temporary file. A
@@ -566,7 +566,7 @@ Settings that depend on the language are in
 `[languages.default]`, which applies to every language, and `[languages.NAME]`, which
 applies to one. They accept:
 
-- `indent_style` (`auto`, `tabs`, `spaces`), `tab_size`, `auto_indent`
+- `indent_style` (`tabs`, `spaces`), `tab_size`, `auto_indent`
 - `auto_pairs`: an array of two-character pairs such as `["()", "[]", "\"\""]`. `[]`
   turns pairing off.
 - `comment`, `block_comment` (`["open", "close"]`)

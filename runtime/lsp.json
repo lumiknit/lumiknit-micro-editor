@@ -146,8 +146,12 @@
     },
     "go": {
       "servers": [
-        "gopls",
-        "golangci-lint-lsp"
+        [
+          "gopls"
+        ],
+        [
+          "golangci-lint-lsp"
+        ]
       ],
       "roots": [
         "go.work",
@@ -178,7 +182,13 @@
     },
     "javascript": {
       "servers": [
-        "tsc-lsp"
+        [
+          "tsc-lsp",
+          "typescript-language-server"
+        ],
+        [
+          "vscode-eslint-language-server"
+        ]
       ],
       "roots": [
         "package.json",
@@ -188,7 +198,13 @@
     },
     "jsx": {
       "servers": [
-        "tsc-lsp"
+        [
+          "tsc-lsp",
+          "typescript-language-server"
+        ],
+        [
+          "vscode-eslint-language-server"
+        ]
       ],
       "roots": [
         "package.json",
@@ -198,7 +214,13 @@
     },
     "typescript": {
       "servers": [
-        "tsc-lsp"
+        [
+          "tsc-lsp",
+          "typescript-language-server"
+        ],
+        [
+          "vscode-eslint-language-server"
+        ]
       ],
       "roots": [
         "package.json",
@@ -217,7 +239,13 @@
     },
     "tsx": {
       "servers": [
-        "tsc-lsp"
+        [
+          "tsc-lsp",
+          "typescript-language-server"
+        ],
+        [
+          "vscode-eslint-language-server"
+        ]
       ],
       "roots": [
         "package.json",
@@ -258,10 +286,14 @@
     },
     "python": {
       "servers": [
-        "ty",
-        "ruff",
-        "jedi",
-        "pylsp"
+        [
+          "ty",
+          "jedi",
+          "pylsp"
+        ],
+        [
+          "ruff"
+        ]
       ],
       "roots": [
         "pyproject.toml",

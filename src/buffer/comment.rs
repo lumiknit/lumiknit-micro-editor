@@ -45,7 +45,11 @@ impl Buffer {
             .collect()
     }
 
-    pub(super) fn toggle_line_comment(&mut self, token: &str, undo_limit: usize) -> Option<ChangeSet> {
+    pub(super) fn toggle_line_comment(
+        &mut self,
+        token: &str,
+        undo_limit: usize,
+    ) -> Option<ChangeSet> {
         let token = token.trim_end();
         let targets = self.text_lines_with_indent();
         if targets.is_empty() {

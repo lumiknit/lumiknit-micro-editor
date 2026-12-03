@@ -118,43 +118,60 @@ pub(super) fn reindent_leading(width: usize, from_width: usize, to: Indentation)
     }
 }
 
-pub(super) fn detect_indent(text: &Rope) -> Indentation {
-    let mut tabs = 0;
-    let mut widths = [0; 9];
+pub(super) fn detect_indent(text: &Rope) -> Option<DetectedIndent> {
+    let mut tab_lines = 0usize;
+    let mut space_lines = 0usize;
+    let mut transitions = [0usize; 9];
+    let mut multiples = [0usize; 9];
+    let mut exact = [0usize; 9];
     let mut previous: usize = 0;
+
     for line in text.lines().take(500) {
         let mut chars = line.chars().peekable();
         if chars.peek() == Some(&'\t') {
-            tabs += 1;
-            previous = 0;
+            if chars.any(|ch| !ch.is_whitespace()) {
+                tab_lines += 1;
+                previous = 0;
+            }
             continue;
         }
         let mut spaces: usize = 0;
         while chars.next_if_eq(&' ').is_some() {
             spaces += 1;
         }
-        if !chars.any(|ch| !ch.is_whitespace()) {
+        if chars.peek() == Some(&'\t') || !chars.any(|ch| !ch.is_whitespace()) {
             continue;
         }
+        if spaces >= 2 {
+            space_lines += 1;
+            for width in 2..=8 {
+                if spaces % width == 0 {
+                    multiples[width] += 1;
+                }
+            }
+            if spaces <= 8 {
+                exact[spaces] += 1;
+            }
+        }
         let difference = previous.abs_diff(spaces);
-        if (2..widths.len()).contains(&difference) {
-            widths[difference] += 1;
+        if (2..=8).contains(&difference) && spaces % difference == 0 {
+            transitions[difference] += 1;
         }
         previous = spaces;
     }
-    let (width, score) = (2..widths.len())
-        .map(|width| (width, widths[width]))
-        .max_by_key(|&(width, score)| (score, std::cmp::Reverse(width)))
-        .unwrap_or((4, 0));
-    if tabs > score {
-        Indentation {
-            tabs: true,
-            width: 4,
-        }
-    } else {
-        Indentation {
-            tabs: false,
-            width: if score == 0 { 4 } else { width },
-        }
+
+    if tab_lines > space_lines {
+        return Some(DetectedIndent::Tabs);
     }
+
+    (2..=8)
+        .filter(|&width| transitions[width] > 0 || exact[width] > 0)
+        .max_by_key(|&width| {
+            (
+                transitions[width] * 2 + multiples[width],
+                exact[width],
+                std::cmp::Reverse(width),
+            )
+        })
+        .map(DetectedIndent::Spaces)
 }

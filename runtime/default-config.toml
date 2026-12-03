@@ -13,23 +13,24 @@ includes = [] # TOML files or directories, relative to config.toml. Example: ["t
 [editor]
 undo_limit = 2048 # Number of undo groups per buffer. 0 disables undo.
 atomic_save = true # true: save through a temp file and rename it over the target. false: always rewrite the target in place.
+auto_detect_indent = true # Detect tabs or 2..=8 spaces when opening or reloading a buffer.
 
 # Per-language settings: indentation, auto pairs, comments, save hooks, formatter and LSP.
 # [languages.default] applies to every language. [languages.NAME] applies to one language
 # and wins over it. The built-in values are in lu --language NAME. Example:
 #
 #[languages.default]
-#indent_style = "spaces"  # auto | tabs | spaces
-#tab_size = 2             # Positive display and indentation width.
+#indent_style = "spaces"     # tabs | spaces (fallback when auto_detect_indent is off or finds none)
+#tab_size = 2                # Display width for tabs, and fallback space width.
 #auto_pairs = ["()", "[]", "{}"] # Two-character pairs. [] disables pairing.
-#auto_indent = true       # Copy the indentation when inserting a new line.
+#auto_indent = true          # Copy the indentation when inserting a new line.
 #trim_trailing_whitespace = true # Remove trailing spaces and tabs on every line when saving.
 #ensure_final_newline = true     # End the file with a line break when saving.
 #format_on_save = true           # Run the formatter first. Save waits; a failure still saves.
 #
 #[languages.go]
 #tab_size = 8
-#lsp = { enabled = false }  # or command = ["gopls", "serve"] to replace the server
+#lsp = { enabled = false }   # or command = ["gopls", "serve"], or ["ty", "ruff"], or [{ command = [...] }, ...]
 #
 # Prebuilt Tree-sitter files take precedence over the grammar's Git repository.
 #[grammar.go]

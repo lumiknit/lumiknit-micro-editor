@@ -69,6 +69,7 @@ fn internal_ids_exist() {
         "view:toggle_notifications",
         "shell:pipe",
         "ts:smart_expand",
+        "lsp:status",
     ] {
         assert!(lookup(id).is_some(), "missing {id}");
     }

@@ -380,7 +380,7 @@ impl App {
             StatusItem::Pos => const { builtin("nav:goto_line") },
             StatusItem::IndentStyle => const { builtin("edit:show_indentation") },
             StatusItem::GotoPalette => const { builtin("nav:goto_palette") },
-            StatusItem::Lsp => const { builtin("lsp:diagnostics") },
+            StatusItem::Lsp => const { builtin("lsp:status") },
             StatusItem::Diagnostics => const { builtin("lsp:diagnostics") },
             StatusItem::Format => const { builtin("edit:show_indentation") },
             StatusItem::Selections | StatusItem::Help => return,

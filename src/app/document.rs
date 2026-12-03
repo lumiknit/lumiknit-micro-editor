@@ -46,13 +46,17 @@ impl Document {
         }
     }
 
+    pub fn apply_editing(&mut self, languages: &Languages, auto_detect_indent: bool) {
+        let editing = match self.language(languages) {
+            Some((_, rule)) => rule.editing.clone(),
+            None => languages.base_editing().clone(),
+        };
+        self.buffer.configure_editing(editing, auto_detect_indent);
+    }
+
     pub fn configure(&mut self, store: &Store, config: &Config) -> Result<(), String> {
         let language = self.language(&config.languages).map(|(_, rule)| rule);
-        let editing = match language {
-            Some(rule) => rule.editing.clone(),
-            None => config.languages.base_editing().clone(),
-        };
-        self.buffer.configure_editing(editing);
+        self.apply_editing(&config.languages, config.settings.editor.auto_detect_indent);
         load_syntax(
             &self.buffer,
             &mut self.syntax,

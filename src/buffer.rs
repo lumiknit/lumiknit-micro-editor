@@ -1,6 +1,6 @@
 use crate::{
     edit::{ChangeSet, EditBatch, Replacement, TextEdit, apply_batch},
-    editing::{Editing, EditingOptions, Indentation},
+    editing::{DetectedIndent, Editing, EditingOptions, Indentation},
     text::LineLayout,
     textobject,
     textutil::{
@@ -24,20 +24,20 @@ use std::{
 };
 
 mod comment;
+mod disk;
 pub mod encoding;
 mod history;
 mod indent;
-mod disk;
 mod lines;
 mod motion;
 mod pairs;
 mod selection;
 mod typing;
 use disk::{DiskStamp, disk_stamp, read_file};
-use indent::detect_indent;
 pub use disk::{DiskState, NOT_TEXT, check_text_head, is_not_utf8, not_text_error};
 pub use encoding::TextEncoding;
 use encoding::{decode, encode, has_utf16_bom, is_utf8, is_utf16};
+use indent::detect_indent;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection {
@@ -132,7 +132,9 @@ pub struct Buffer {
     /// Encoding the file is read and saved in. UTF-8 unless the user chose another.
     encoding: TextEncoding,
     crlf: bool,
-    detected_indent: Indentation,
+    detected_indent: Option<DetectedIndent>,
+    auto_detect_indent: bool,
+    options: EditingOptions,
     editing: Editing,
     undo: VecDeque<HistoryEntry>,
     redo: VecDeque<HistoryEntry>,
@@ -211,6 +213,8 @@ impl Buffer {
             }
         });
         let indent = detect_indent(&text);
+        let auto_detect_indent = true;
+        let options = EditingOptions::default();
         let stamp = path.as_deref().and_then(disk_stamp);
         Self {
             text,
@@ -224,7 +228,9 @@ impl Buffer {
             encoding: TextEncoding::utf8(),
             crlf,
             detected_indent: indent,
-            editing: EditingOptions::default().resolve(indent),
+            auto_detect_indent,
+            editing: options.clone().resolve(indent, auto_detect_indent),
+            options,
             selections: vec![Selection::cursor(0)],
             undo: VecDeque::new(),
             redo: VecDeque::new(),
@@ -310,6 +316,8 @@ impl Buffer {
             self.saved.clone().unwrap_or_default(),
             self.saved.clone(),
         );
+        snapshot.auto_detect_indent = self.auto_detect_indent;
+        snapshot.options = self.options.clone();
         snapshot.editing = self.editing.clone();
         snapshot.encoding = self.encoding;
         snapshot
@@ -510,7 +518,6 @@ impl Buffer {
         );
         Some(change)
     }
-
 }
 
 /// The part where `old` and `new` differ, as `(start, old_end, new_end)` in chars. The common

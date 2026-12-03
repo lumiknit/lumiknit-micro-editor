@@ -21,6 +21,7 @@ fn defaults_come_from_the_default_config() {
     let config = Config::defaults().unwrap();
     assert_eq!(config.settings.editor.undo_limit, 2048);
     assert!(config.settings.editor.atomic_save);
+    assert!(config.settings.editor.auto_detect_indent);
     assert_eq!(config.settings.view.gutter.error, "×");
     assert_eq!(config.settings.ui.status_bar_left.len(), 1);
     assert_eq!(config.settings.ui.status_bar_right.len(), 5);
@@ -42,6 +43,12 @@ fn atomic_save_can_be_turned_off_in_the_editor_table() {
         config.settings.editor.undo_limit,
         Config::defaults().unwrap().settings.editor.undo_limit
     );
+}
+
+#[test]
+fn auto_detect_indent_can_be_turned_off_in_the_editor_table() {
+    let config = compile(table("[editor]\nauto_detect_indent = false\n")).unwrap();
+    assert!(!config.settings.editor.auto_detect_indent);
 }
 
 #[test]

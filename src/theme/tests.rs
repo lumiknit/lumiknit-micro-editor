@@ -36,8 +36,7 @@ fn default_theme_uses_ansi_slots_and_resolves_specific_scopes() {
 #[test]
 fn overrides_support_true_color_and_no_color_keeps_decorations() {
     let styles =
-        toml::from_str(r##""function" = { fg = "#ddb66a", modifiers = ["underline"] }"##)
-            .unwrap();
+        toml::from_str(r##""function" = { fg = "#ddb66a", modifiers = ["underline"] }"##).unwrap();
     let theme = Theme::with_overrides(styles).unwrap();
     let style = theme.style("function.method").unwrap();
     assert_eq!(sgr(style, true), "\x1b[0;4;38;2;221;182;106m");
@@ -61,8 +60,7 @@ fn grouped_tables_flatten_and_styles_replace_whole() {
     // Groups from the built-in file still apply.
     assert!(theme.style("file_list.symlink").is_some());
     // Nested dotted names and grouped tables mean the same thing.
-    let dotted: toml::Table =
-        toml::from_str("\"file_list.directory\" = { fg = \"red\" }").unwrap();
+    let dotted: toml::Table = toml::from_str("\"file_list.directory\" = { fg = \"red\" }").unwrap();
     let theme = Theme::with_overrides(dotted).unwrap();
     assert_eq!(
         sgr(theme.style("file_list.directory").unwrap(), true),

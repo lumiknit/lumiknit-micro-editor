@@ -21,13 +21,13 @@ use std::{
     sync::mpsc,
 };
 
-mod view;
-mod preview;
+mod accept;
 mod finder;
 mod grep_poll;
 mod keys;
-mod accept;
 mod menus;
+mod preview;
+mod view;
 
 /// Largest preview read of a whole file from the top, in bytes.
 const PREVIEW_LIMIT: usize = 32 * 1024;

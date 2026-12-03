@@ -7,12 +7,10 @@ impl App {
 
     /// Whether the buffer's indentation is what `languages.default` gives its detected indent.
     pub fn indent_is_default(&self, buffer: &Buffer) -> bool {
-        let default = self
-            .config
-            .languages
-            .base_editing()
-            .clone()
-            .resolve(buffer.detected_indentation());
+        let default = self.config.languages.base_editing().clone().resolve(
+            buffer.detected_indentation(),
+            self.config.settings.editor.auto_detect_indent,
+        );
         buffer.indentation() == default.indent
     }
 

@@ -59,8 +59,7 @@ fn set_language_overrides_the_file_name_until_detect_is_chosen() {
 
 #[test]
 fn read_only_report_refuses_edits_but_still_copies() {
-    let mut app =
-        super::App::report("Report".into(), "guide.md".into(), "hello\n".into()).unwrap();
+    let mut app = super::App::report("Report".into(), "guide.md".into(), "hello\n".into()).unwrap();
     app.run([const { builtin("edit:select_all") }]);
     app.run([const { builtin("edit:delete") }]);
     app.run([const { builtin("edit:cut") }]);

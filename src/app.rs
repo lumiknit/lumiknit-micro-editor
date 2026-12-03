@@ -47,20 +47,20 @@ pub use crate::popup::{Body, Confirm, Doc, Item, Keys, List, Popup, Preview, Pro
 pub(crate) use files::resolve_path;
 pub use panes::{Hit, HitTarget, PaneRender};
 
-mod open;
+mod close;
+mod confirm;
+mod edit;
+mod explorer;
+mod goto;
 mod jumps;
+mod keys;
 mod lsp_control;
 mod lsp_poll;
-mod keys;
-mod edit;
-mod status;
-mod search_key;
-mod run;
-mod goto;
-mod explorer;
-mod confirm;
+mod open;
 mod reload;
-mod close;
+mod run;
+mod search_key;
+mod status;
 
 pub struct App {
     documents: Vec<Document>,
@@ -316,7 +316,6 @@ impl App {
         }
         &mut self.documents[index].buffer
     }
-
 
     pub fn autocomplete_options(&self) -> &crate::config::AutocompleteOptions {
         &self.config.settings.autocomplete

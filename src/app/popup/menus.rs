@@ -77,7 +77,12 @@ impl App {
 
     /// Runs when the query of the open finder changed. Starts the symbol request, loads the
     /// workspace the first time a file query needs it, and starts a grep.
-    pub(in crate::app) fn palette_query_changed(&mut self, list: &mut List, previous: &str, input: &str) {
+    pub(in crate::app) fn palette_query_changed(
+        &mut self,
+        list: &mut List,
+        previous: &str,
+        input: &str,
+    ) {
         let Body::Finder(finder) = &mut list.body else {
             return;
         };

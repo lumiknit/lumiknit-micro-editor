@@ -49,7 +49,11 @@ impl App {
     }
 
     /// Opens `path` as text in `encoding`, which the user chose.
-    pub(super) fn open_encoded(&mut self, path: PathBuf, encoding: TextEncoding) -> Result<(), String> {
+    pub(super) fn open_encoded(
+        &mut self,
+        path: PathBuf,
+        encoding: TextEncoding,
+    ) -> Result<(), String> {
         let buffer = Buffer::load(Some(path.clone()), encoding.codec)
             .map_err(|error| read_error(&path, &error))?;
         self.install_document(path, buffer);

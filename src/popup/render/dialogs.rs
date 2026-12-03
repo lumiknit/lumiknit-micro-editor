@@ -119,13 +119,27 @@ pub fn doc_overlay(
             if editor.height == 0 {
                 return None;
             }
-            let geo = geometry(editor, Some(28), false);
+            let corner = text
+                .lines()
+                .map(|line| line.width() + 2)
+                .max()
+                .unwrap_or(0)
+                .max(doc.title.width() + 4)
+                + 2;
+            let geo = geometry(editor, Some(corner.max(28)), false);
             let mut lines = Vec::new();
             push_title(&mut lines, &geo, doc.title);
-            lines.push(Line {
-                text: format!(" {text}"),
-                ..Line::default()
-            });
+            let wrap_width = geo.inner_width.saturating_sub(2).max(1);
+            let limit = geo.space.saturating_sub(lines.len());
+            for line in wrapped_lines(&text, wrap_width, limit) {
+                lines.push(Line {
+                    text: format!(" {line}"),
+                    ..Line::default()
+                });
+            }
+            if lines.is_empty() {
+                lines.push(Line::default());
+            }
             let y = corner_y(&geo, lines.len());
             Some(simple_box(editor, theme, &geo, y, doc.title, lines, None))
         }

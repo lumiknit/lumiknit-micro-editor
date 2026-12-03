@@ -63,6 +63,11 @@ impl Buffer {
         self.saved_revision = self.revision;
         self.crlf = crlf;
         self.detected_indent = detected_indent;
+        self.editing = self
+            .options
+            .clone()
+            .resolve(detected_indent, self.auto_detect_indent);
+        self.goal_columns.clear();
         self.group = None;
         change
     }
@@ -239,7 +244,10 @@ pub(super) fn read_text(path: &Path, codec: &'static Encoding) -> io::Result<(Ro
     Ok((Rope::from_str(&text), encoding))
 }
 
-pub(super) fn read_file(path: &Path, codec: &'static Encoding) -> io::Result<Option<(Rope, TextEncoding)>> {
+pub(super) fn read_file(
+    path: &Path,
+    codec: &'static Encoding,
+) -> io::Result<Option<(Rope, TextEncoding)>> {
     match fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => read_text(path, codec).map(Some),
         Ok(_) => Err(io::Error::other("Expected a regular file")),
@@ -275,7 +283,12 @@ pub(super) fn resolve_link(path: &Path) -> io::Result<PathBuf> {
 /// file be replaced. The file is written in place instead when `atomic` is false, or when a
 /// rename would lose something: a hard link (the other names would be split off), the owner
 /// (which cannot be kept without root), or a folder that does not allow a temporary file.
-pub(super) fn write_file(target: &Path, bytes: &[u8], replace: bool, atomic: bool) -> io::Result<()> {
+pub(super) fn write_file(
+    target: &Path,
+    bytes: &[u8],
+    replace: bool,
+    atomic: bool,
+) -> io::Result<()> {
     let metadata = match fs::metadata(target) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {

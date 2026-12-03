@@ -131,6 +131,8 @@
 "ctrl+t ctrl+m" = "view:toggle_notifications"
 "ctrl+t v" = "diff:saved"
 "ctrl+t ctrl+v" = "diff:saved"
+"ctrl+t c" = "edit:copy_pos"
+"ctrl+t ctrl+c" = "edit:copy_pos"
 
 # Multiple cursors, lines, brackets, and pipes. Legacy terminals send ctrl+| and
 # ctrl+\ as the same byte, so both are bound.
