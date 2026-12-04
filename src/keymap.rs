@@ -1,4 +1,6 @@
 use crate::app::commands::{Cmd, find};
+
+mod builtin;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MediaKeyCode, ModifierKeyCode};
 use serde::Deserialize;
 use std::{
@@ -421,7 +423,13 @@ impl KeyTables {
         let mut errors = Vec::new();
         for (scope, table) in [(Scope::Any, &self.any), (Scope::Range, &self.range)] {
             for (keys, value) in table {
-                if let Err(error) = root.bind(keys, scope, value.names(), group) {
+                let commands = value
+                    .names()
+                    .into_iter()
+                    .map(find)
+                    .collect::<Result<Vec<_>, _>>();
+                let result = commands.and_then(|commands| root.bind(keys, scope, &commands, group));
+                if let Err(error) = result {
                     errors.push(format!("Key binding {keys}: {error}"));
                 }
             }
@@ -441,11 +449,9 @@ pub struct KeymapConfig {
     pub groups: BTreeMap<String, KeyTables>,
 }
 
-/// Built-in groups by name. Each file uses the `[any]` and `[range]` format.
-const BUILTIN_GROUPS: &[(&str, &str)] = &[
-    ("core", include_str!("../runtime/keymaps/core.toml")),
-    ("alty", include_str!("../runtime/keymaps/alty.toml")),
-];
+/// Built-in groups by name.
+const BUILTIN_GROUPS: &[(&str, &builtin::Group)] =
+    &[("core", &builtin::CORE), ("alty", &builtin::ALTY)];
 
 /// Always mountable, and empty unless the user fills `[keymap.groups.user]`.
 const USER_GROUP: &str = "user";
@@ -465,17 +471,13 @@ struct BindingNode {
 }
 
 impl BindingNode {
-    fn bind<'a>(
+    fn bind(
         &mut self,
         keys: &str,
         scope: Scope,
-        commands: impl IntoIterator<Item = &'a str>,
+        commands: &[Cmd],
         group: &Rc<str>,
     ) -> Result<(), String> {
-        let commands = commands
-            .into_iter()
-            .map(find)
-            .collect::<Result<Vec<_>, _>>()?;
         // Parse every key before touching the tree, so a bad key adds nothing.
         let keys = keys
             .split_whitespace()
@@ -489,7 +491,7 @@ impl BindingNode {
             node = node.children.entry(key).or_default();
         }
         node.bindings[scope as usize] = Some(Binding {
-            commands,
+            commands: commands.to_vec(),
             group: Rc::clone(group),
         });
         Ok(())
@@ -750,9 +752,15 @@ impl Keymap {
             let group: Rc<str> = Rc::from(name.as_str());
             // The built-in group comes first, so the user's group merges over it per key.
             if let Some((_, source)) = builtin {
-                let tables: KeyTables = toml::from_str(source)
-                    .map_err(|error| format!("Built-in keymap {name}: {error}"))?;
-                let errors = tables.bind_into(&mut root, &group);
+                let errors: Vec<String> = [(Scope::Any, source.any), (Scope::Range, source.range)]
+                    .into_iter()
+                    .flat_map(|(scope, table)| table.iter().map(move |entry| (scope, entry)))
+                    .filter_map(|(scope, &(keys, commands))| {
+                        root.bind(keys, scope, commands, &group)
+                            .err()
+                            .map(|error| format!("Key binding {keys}: {error}"))
+                    })
+                    .collect();
                 if !errors.is_empty() {
                     return Err(format!("Built-in keymap {name}: {}", errors.join("; ")));
                 }

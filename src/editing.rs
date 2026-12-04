@@ -107,7 +107,10 @@ pub struct EditingOptions {
     pub block_comment: Option<(String, String)>,
     /// Remove trailing spaces and tabs on every line when saving.
     pub trim_trailing_whitespace: Option<bool>,
-    /// End the file with a line break when saving.
+    /// Remove every line break at the end of the file when saving. Runs before
+    /// `ensure_final_newline`.
+    pub trim_final_newline: Option<bool>,
+    /// End the file with a line break when saving, if it does not already end with one.
     pub ensure_final_newline: Option<bool>,
     /// Run the formatter before saving. The save waits for it to finish.
     pub format_on_save: Option<bool>,
@@ -141,8 +144,9 @@ impl EditingOptions {
             auto_indent: self.auto_indent.unwrap_or(true),
             comment: self.comment.filter(|token| !token.trim().is_empty()),
             block_comment: self.block_comment,
-            trim_trailing_whitespace: self.trim_trailing_whitespace.unwrap_or(false),
-            ensure_final_newline: self.ensure_final_newline.unwrap_or(false),
+            trim_trailing_whitespace: self.trim_trailing_whitespace.unwrap_or(true),
+            trim_final_newline: self.trim_final_newline.unwrap_or(true),
+            ensure_final_newline: self.ensure_final_newline.unwrap_or(true),
             format_on_save: self.format_on_save.unwrap_or(false),
         }
     }
@@ -156,6 +160,7 @@ pub struct Editing {
     pub comment: Option<String>,
     pub block_comment: Option<(String, String)>,
     pub trim_trailing_whitespace: bool,
+    pub trim_final_newline: bool,
     pub ensure_final_newline: bool,
     pub format_on_save: bool,
 }

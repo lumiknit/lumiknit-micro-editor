@@ -1,4 +1,4 @@
-use super::{App, Confirm, Popup};
+use super::{App, Cmd, Confirm, Popup};
 use crate::{buffer::TextEncoding, lsp};
 use std::{
     path::PathBuf,
@@ -24,6 +24,8 @@ pub(crate) struct SaveRequest {
     path: PathBuf,
     encoding: TextEncoding,
     after: AfterSave,
+    /// Whether the save runs the formatter and the save hooks. A raw save does neither.
+    hooks: bool,
 }
 
 impl SaveRequest {
@@ -47,6 +49,7 @@ impl App {
             path,
             encoding: document.buffer.encoding(),
             after,
+            hooks: true,
         }
     }
 
@@ -57,6 +60,13 @@ impl App {
 
     pub(super) fn save_current(&mut self, path: PathBuf) -> Result<(), String> {
         let request = self.save_request(self.active_document(), path, AfterSave::Stay);
+        self.start_save(request)
+    }
+
+    /// Saves the active document to its own path as it is: no formatter, no save hooks.
+    pub(super) fn save_raw(&mut self) -> Result<(), String> {
+        let mut request = self.active_save_request(AfterSave::Stay)?;
+        request.hooks = false;
         self.start_save(request)
     }
 
@@ -98,7 +108,10 @@ impl App {
 
     fn start_save(&mut self, request: SaveRequest) -> Result<(), String> {
         self.check_save_pending()?;
-        if request.original_path.as_ref() == Some(&request.path) && self.buffer().format_on_save() {
+        if request.hooks
+            && request.original_path.as_ref() == Some(&request.path)
+            && self.buffer().format_on_save()
+        {
             match self.start_format() {
                 Ok(formatting) => {
                     self.pending_save = Some(PendingSave {
@@ -196,7 +209,9 @@ impl App {
         }
         let path_changed = old_path.as_ref() != Some(path);
         let limit = self.config.settings.editor.undo_limit;
-        self.edit_document(index, |buffer, _| buffer.save_hooks(limit));
+        if request.hooks {
+            self.edit_document(index, |buffer, _| buffer.save_hooks(limit));
+        }
         let atomic = self.config.settings.editor.atomic_save;
         match self.documents[index]
             .buffer
@@ -245,8 +260,7 @@ impl App {
             self.select_document(index);
             if quit {
                 self.explorer(true)?;
-                self.commands
-                    .push_front(const { super::builtin("file:save_all_quit") });
+                self.commands.push_front(Cmd::FileSaveAllQuit);
                 return Ok(());
             }
             return Err("An unsaved buffer has no path. Use Save File As.".into());

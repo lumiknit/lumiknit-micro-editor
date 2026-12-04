@@ -156,3 +156,22 @@ fn atomic_save_setting_reaches_the_save_path() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "b\na\n");
     assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
 }
+
+#[test]
+fn raw_save_skips_save_hooks_even_when_they_are_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    std::fs::write(
+        &config_path,
+        "[languages.default]\ntrim_trailing_whitespace = true\nensure_final_newline = true\n",
+    )
+    .unwrap();
+    let config = Config::load(&config_path).unwrap();
+    let path = dir.path().join("notes.txt");
+    std::fs::write(&path, "a\n").unwrap();
+    let mut app = App::with_config(vec![path.clone()], None, config, None).unwrap();
+    let path = app.buffer().path.clone().unwrap();
+    app.paste("b  \n");
+    app.run([crate::app::commands::Cmd::FileSaveRaw]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "b  \na\n");
+}

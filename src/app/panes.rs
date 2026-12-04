@@ -1,4 +1,4 @@
-use super::{App, Buffer, Rc, Selection, StatusItem, Syntax, commands::builtin, lsp, search};
+use super::{App, Buffer, Rc, Selection, StatusItem, Syntax, commands::Cmd, lsp, search};
 use crate::{
     diff::{Alignment, LineDiff},
     layout::{View, ViewOptions},
@@ -376,13 +376,13 @@ impl App {
 
     pub(super) fn status_click(&mut self, item: StatusItem) {
         let command = match item {
-            StatusItem::File | StatusItem::Path => const { builtin("buffer:switch") },
-            StatusItem::Pos => const { builtin("nav:goto_line") },
-            StatusItem::IndentStyle => const { builtin("edit:show_indentation") },
-            StatusItem::GotoPalette => const { builtin("nav:goto_palette") },
-            StatusItem::Lsp => const { builtin("lsp:status") },
-            StatusItem::Diagnostics => const { builtin("lsp:diagnostics") },
-            StatusItem::Format => const { builtin("edit:show_indentation") },
+            StatusItem::File | StatusItem::Path => Cmd::BufferSwitch,
+            StatusItem::Pos => Cmd::NavGotoLine,
+            StatusItem::IndentStyle => Cmd::EditShowIndentation,
+            StatusItem::GotoPalette => Cmd::NavGotoPalette,
+            StatusItem::Lsp => Cmd::LspStatus,
+            StatusItem::Diagnostics => Cmd::LspDiagnostics,
+            StatusItem::Format => Cmd::EditShowIndentation,
             StatusItem::Selections | StatusItem::Help => return,
         };
         self.run([command]);

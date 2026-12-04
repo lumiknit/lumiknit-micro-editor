@@ -1,8 +1,9 @@
 use super::*;
+use crate::app::Popup;
 use std::collections::HashSet;
 
 #[test]
-fn ids_are_unique_snake_case() {
+fn ids_are_unique_snake_case_and_resolve_to_their_command() {
     let is_snake = |part: &str| {
         !part.is_empty()
             && part
@@ -10,19 +11,20 @@ fn ids_are_unique_snake_case() {
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
     };
     let mut seen = HashSet::new();
-    for cmd in all() {
+    for &cmd in Cmd::ALL {
         let id = cmd.id();
         assert!(seen.insert(id), "duplicate id {id}");
         let (category, name) = id
             .split_once(':')
             .unwrap_or_else(|| panic!("id without category: {id}"));
         assert!(is_snake(category) && is_snake(name), "not snake_case: {id}");
+        assert_eq!(lookup(id), Some(cmd), "lookup({id})");
     }
 }
 
 #[test]
 fn find_takes_exact_ids_only() {
-    assert_eq!(find("buffer:close").unwrap().id(), "buffer:close");
+    assert_eq!(find("buffer:close"), Ok(Cmd::BufferClose));
     assert!(find("close").is_err());
     assert!(find("buffer:close_buffer").is_err());
     assert!(find("buffer:close-buffer").is_err());
@@ -32,45 +34,60 @@ fn find_takes_exact_ids_only() {
 
 #[test]
 fn labels_come_from_ids_unless_overridden() {
-    let label = |id| builtin(id).label().into_owned();
-    assert_eq!(label("buffer:close"), "Buffer: Close");
-    assert_eq!(label("pane:split_stacked"), "Pane: Split Stacked");
-    assert_eq!(label("app:palette"), "Command Palette");
-    assert_eq!(label("edit:select_line_start"), "Edit: Select Line Start");
+    let label = |cmd: Cmd| cmd.label().into_owned();
+    assert_eq!(label(Cmd::BufferClose), "Buffer: Close");
+    assert_eq!(label(Cmd::PaneSplitStacked), "Pane: Split Stacked");
+    assert_eq!(label(Cmd::AppPalette), "Command Palette");
+    assert_eq!(label(Cmd::EditSelectLineStart), "Edit: Select Line Start");
 }
 
 #[test]
 fn behavior_depends_on_selection_and_falls_back_to_label() {
-    assert_eq!(builtin("edit:copy").behavior(false), "Copy cursor lines");
-    assert_eq!(builtin("edit:copy").behavior(true), "Copy selected ranges");
-    assert_eq!(builtin("edit:backspace").behavior(false), "Edit: Backspace");
+    assert_eq!(Cmd::EditCopy.behavior(false), "Copy cursor lines");
+    assert_eq!(Cmd::EditCopy.behavior(true), "Copy selected ranges");
+    assert_eq!(Cmd::EditBackspace.behavior(false), "Edit: Backspace");
+    assert_eq!(Cmd::EditBackspace.behavior(true), "Delete selected ranges");
+}
+
+#[test]
+fn buffer_next_moves_to_the_following_buffer_and_wraps() {
+    let mut app = App::for_tests(Vec::new());
+    app.run([Cmd::BufferScratch]);
+    let count = app.documents.len();
+    assert!(count >= 2);
+    let start = app.active_document();
+    app.run([Cmd::BufferNext]);
+    assert_eq!(app.active_document(), (start + 1) % count);
+}
+
+#[test]
+fn search_regex_opens_the_search_bar() {
+    let mut app = App::for_tests(Vec::new());
+    app.run([Cmd::SearchRegex]);
+    assert!(app.search.is_some());
+}
+
+#[test]
+fn shell_run_asks_for_a_command_in_a_prompt() {
+    let mut app = App::for_tests(Vec::new());
+    app.run([Cmd::ShellRun]);
+    assert!(matches!(app.popup, Some(Popup::Prompt(_))));
+}
+
+#[test]
+fn toggle_wrap_flips_the_wrap_setting() {
+    let mut app = App::for_tests(Vec::new());
+    let before = app.config.settings.view.wrap;
+    app.run([Cmd::ViewToggleWrap]);
+    assert_eq!(app.config.settings.view.wrap, !before);
+}
+
+#[test]
+fn diagnostics_without_a_language_server_report_none() {
+    let mut app = App::for_tests(Vec::new());
+    app.run([Cmd::LspDiagnostics]);
     assert_eq!(
-        builtin("edit:backspace").behavior(true),
-        "Delete selected ranges"
+        app.latest_notice().map(|notice| notice.text.as_str()),
+        Some("No diagnostics for this buffer")
     );
-}
-
-#[test]
-fn commands_compare_by_id() {
-    assert!(builtin("file:save") == find("file:save").unwrap());
-    assert!(builtin("file:save") != builtin("file:save_as"));
-}
-
-#[test]
-fn internal_ids_exist() {
-    // Every id the editor refers to internally must exist.
-    for id in [
-        "app:palette",
-        "nav:goto_palette",
-        "nav:live_grep",
-        "nav:goto_line",
-        "file:save_all_quit",
-        "edit:complete_or_accept",
-        "view:toggle_notifications",
-        "shell:pipe",
-        "ts:smart_expand",
-        "lsp:status",
-    ] {
-        assert!(lookup(id).is_some(), "missing {id}");
-    }
 }

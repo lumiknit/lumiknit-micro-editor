@@ -29,9 +29,7 @@ impl App {
             KeyCode::Enter => search.advance(false),
             _ => {
                 let bound = self.input_commands(event, search.input.has_selection());
-                if bound.is_some_and(|commands| {
-                    commands.contains(&const { builtin("edit:select_next_occurrence") })
-                }) {
+                if bound.is_some_and(|commands| commands.contains(&Cmd::EditSelectNextOccurrence)) {
                     search.mark_current();
                     self.search = Some(search);
                     self.focus_cursor();

@@ -348,24 +348,55 @@ impl Buffer {
                 }
             }
         }
-        if self.editing.ensure_final_newline && len > 0 {
-            // Trimming may have emptied the last line, which then ends after the previous break.
-            let end = match edits.last() {
-                Some((range, _)) if range.end == len => range.start,
-                _ => len,
-            };
-            if end > 0 && self.text.char(end - 1) != '\n' {
-                let eol = self.eol();
+        let trim_final = self.editing.trim_final_newline;
+        let ensure_final = self.editing.ensure_final_newline;
+        let eol = self.eol().to_owned();
+        if len > 0 && trim_final {
+            // Every line break at the end goes, and blanks removed above do not count as text.
+            let kept = self.kept_end(len, &edits, true);
+            if kept < len {
+                edits.retain(|(range, _)| range.start < kept);
+                let value = if ensure_final {
+                    eol.clone()
+                } else {
+                    String::new()
+                };
+                edits.push((kept..len, value));
+            }
+        }
+        if len > 0 && ensure_final {
+            // Blanks removed above do not count as text, so the text ends where they begin.
+            let kept = self.kept_end(len, &edits, false);
+            if kept > 0 && self.text.char(kept - 1) != '\n' {
                 match edits.last_mut() {
                     Some((range, value)) if range.end == len => *value = eol.to_owned(),
                     _ => edits.push((len..len, eol.to_owned())),
                 }
             }
         }
+        // Drop edits that change nothing, so a clean file reports no change.
+        edits.retain(|(range, value)| self.text.slice(range.clone()) != value.as_str());
         if edits.is_empty() {
             return None;
         }
         self.apply_format_edits(edits, undo_limit)
+    }
+
+    /// The end of the text that stays after `removed` is applied: scans back from `len` over
+    /// characters inside removed ranges, and over line breaks too when `skip_breaks` is set.
+    fn kept_end(&self, len: usize, removed: &[(Range<usize>, String)], skip_breaks: bool) -> usize {
+        let mut end = len;
+        while end > 0 {
+            let pos = end - 1;
+            let ch = self.text.char(pos);
+            let is_removed = removed.iter().any(|(range, _)| range.contains(&pos));
+            if is_removed || (skip_breaks && (ch == '\n' || ch == '\r')) {
+                end = pos;
+            } else {
+                break;
+            }
+        }
+        end
     }
 
     /// Text that cut-to-line-end removes: each selection's text, or from each cursor to

@@ -91,61 +91,6 @@ fn user_keymap(user: &str) -> Keymap {
 }
 
 #[test]
-fn default_pipe_binding_matches_shifted_bar() {
-    let keymap = user_keymap("");
-    // ctrl+| is a top-level key. Its shifted-bar event matches it.
-    let event = KeyEvent::new(
-        KeyCode::Char('|'),
-        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-    );
-    let action = keymap
-        .advance(None, Key::from(event))
-        .and_then(|pipe| pipe.action(false).map(|action| action.commands().to_vec()));
-    assert!(action.is_some_and(|commands| commands == [find("shell:pipe").unwrap()]));
-}
-
-#[test]
-fn goto_prefix_binds_plain_and_ctrl_keys_to_the_same_commands() {
-    let keymap = user_keymap("");
-    let command = |sequence: &str| {
-        let mut prefix = None;
-        for text in sequence.split_whitespace() {
-            prefix = keymap.advance(prefix.as_ref(), Key::parse(text).unwrap());
-        }
-        prefix.and_then(|node| node.action(false).map(|action| action.commands().to_vec()))
-    };
-    assert!(command("ctrl+g g") == Some(vec![find("nav:goto_line").unwrap()]));
-    assert!(command("ctrl+g ctrl+g") == command("ctrl+g g"));
-    assert!(command("ctrl+g h") == Some(vec![find("nav:line_start").unwrap()]));
-    assert!(command("ctrl+g ctrl+h") == command("ctrl+g h"));
-    assert!(command("ctrl+g |") == Some(vec![find("nav:goto_column").unwrap()]));
-    assert!(command("ctrl+t 3") == Some(vec![find("pane:split_side_by_side").unwrap()]));
-    assert!(command("ctrl+t c") == Some(vec![find("edit:copy_pos").unwrap()]));
-    assert!(command("ctrl+t ctrl+c") == command("ctrl+t c"));
-    assert!(command("ctrl+l =") == Some(vec![find("edit:format").unwrap()]));
-    // The old ctrl+g window and pipe keys are gone.
-    assert!(command("ctrl+g 3").is_none());
-    assert!(command("ctrl+g /").is_none());
-}
-
-#[test]
-fn shared_ctrl_twins_show_as_one_entry() {
-    let keymap = user_keymap("");
-    let goto = keymap.advance(None, Key::parse("ctrl+g").unwrap()).unwrap();
-    let hints = goto.action(false).unwrap().hints.clone().unwrap();
-    assert!(hints.iter().any(|hint| hint.starts_with("(⌃)G  ")));
-    assert!(!hints.iter().any(|hint| hint.starts_with("⌃G  ")));
-    // The shortcut names the prefix and the collapsed key.
-    assert_eq!(
-        keymap.shortcut(find("nav:goto_line").unwrap(), false),
-        Some("⌃G (⌃)G")
-    );
-    let rows = keymap.bindings();
-    assert!(rows.contains_key(&("ctrl+g (ctrl+)g".to_owned(), false)));
-    assert!(!rows.contains_key(&("ctrl+g ctrl+g".to_owned(), false)));
-}
-
-#[test]
 fn prefix_with_its_own_command_hints_space() {
     // A prefix key that is bound runs its command on Space, shown as `Space  <label>`.
     let keymap = user_keymap("[any]\n\"ctrl+j\" = \"file:save\"\n\"ctrl+j g\" = \"file:open\"");
@@ -153,7 +98,7 @@ fn prefix_with_its_own_command_hints_space() {
     assert!(
         prefix
             .action(false)
-            .is_some_and(|action| action.commands() == [find("file:save").unwrap()])
+            .is_some_and(|action| action.commands() == [Cmd::FileSave])
     );
     let hints = prefix.action(false).and_then(|action| action.hints.clone());
     assert!(hints.is_some_and(|hints| hints.iter().any(|hint| hint == "Space  File: Save")));
@@ -169,7 +114,7 @@ fn space_in_a_prefix_runs_the_prefix_own_command() {
     // A bound prefix with no Space binding of its own: Space runs the prefix command.
     let prefix = keymap.advance(None, Key::parse("ctrl+j").unwrap()).unwrap();
     let next = keymap.advance(Some(&prefix), space).unwrap();
-    assert!(commands(&next) == Some(vec![find("file:save").unwrap()]));
+    assert!(commands(&next) == Some(vec![Cmd::FileSave]));
     assert!(
         next.action(false)
             .is_some_and(|action| action.hints.is_none())
@@ -177,7 +122,7 @@ fn space_in_a_prefix_runs_the_prefix_own_command() {
     // A Space binding of its own wins over the prefix command.
     let prefix = keymap.advance(None, Key::parse("ctrl+k").unwrap()).unwrap();
     let next = keymap.advance(Some(&prefix), space).unwrap();
-    assert!(commands(&next) == Some(vec![find("edit:copy").unwrap()]));
+    assert!(commands(&next) == Some(vec![Cmd::EditCopy]));
     // A prefix without its own command has no Space, and Space at the top level is not a prefix key.
     let bare = keymap.advance(None, Key::parse("f11").unwrap()).unwrap();
     assert!(keymap.advance(Some(&bare), space).is_none());
@@ -199,8 +144,8 @@ fn binding_value_is_one_command_or_a_sequence() {
             })
             .unwrap()
     };
-    assert!(commands_of("ctrl+j") == [find("file:save").unwrap()]);
-    assert!(commands_of("ctrl+k") == [find("nav:line_start").unwrap(), find("edit:cut").unwrap()]);
+    assert!(commands_of("ctrl+j") == [Cmd::FileSave]);
+    assert!(commands_of("ctrl+k") == [Cmd::NavLineStart, Cmd::EditCut]);
 }
 
 #[test]
@@ -268,8 +213,8 @@ fn user_entries_override_per_scope_and_empty_array_unbinds() {
                     .map(|action| action.commands().to_vec())
             })
     };
-    assert!(action("ctrl+c", false) == Some(vec![find("edit:copy").unwrap()]));
-    assert!(action("ctrl+c", true) == Some(vec![find("file:save").unwrap()]));
+    assert!(action("ctrl+c", false) == Some(vec![Cmd::EditCopy]));
+    assert!(action("ctrl+c", true) == Some(vec![Cmd::FileSave]));
     assert!(action("ctrl+x", false).is_none());
     assert!(action("ctrl+x", true).is_none());
 }
@@ -293,7 +238,7 @@ fn user_group_merges_over_builtin_group_of_the_same_name() {
             .action(false)
             .map(|action| action.commands().to_vec())
     });
-    assert!(commands == Some(vec![find("file:open").unwrap()]));
+    assert!(commands == Some(vec![Cmd::FileOpen]));
     // The other core binding is still there.
     assert!(
         keymap
@@ -325,29 +270,4 @@ fn later_mounts_override_earlier_ones_and_unknown_groups_are_errors() {
 fn default_mounts_bind_the_built_in_groups() {
     let config: KeymapConfig = toml::from_str("mount = [\"alty\", \"core\", \"user\"]").unwrap();
     assert!(Keymap::compile(&config).is_ok());
-}
-
-#[test]
-fn alty_group_binds_alt_keys_and_shift_variants() {
-    let config: KeymapConfig = toml::from_str("mount = [\"alty\"]").unwrap();
-    let keymap = Keymap::compile(&config).unwrap();
-    let commands = |text: &str, selected| {
-        keymap
-            .advance(None, Key::parse(text).unwrap())
-            .and_then(|prefix| {
-                prefix
-                    .action(selected)
-                    .map(|action| action.commands().to_vec())
-            })
-    };
-    assert!(commands("alt+h", false) == Some(vec![find("nav:left").unwrap()]));
-    assert!(commands("alt+shift+h", false) == Some(vec![find("edit:select_left").unwrap()]));
-    assert!(commands("alt+y", false) == Some(vec![find("nav:smart_line_start").unwrap()]));
-    assert!(commands("alt+;", false) == Some(vec![find("edit:complete_or_accept").unwrap()]));
-    assert!(commands("alt+shift+a", false) == Some(vec![find("edit:select_all").unwrap()]));
-    assert!(commands("ctrl+j", false) == Some(vec![find("shell:run_selection").unwrap()]));
-    // The group name is recorded for `lu --keys`.
-    let bound = keymap.bindings();
-    let row = bound.get(&("alt+h".to_owned(), false)).unwrap();
-    assert_eq!(row.group.as_ref(), "alty");
 }

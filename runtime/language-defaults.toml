@@ -13,8 +13,9 @@
 [default]
 auto_pairs = ["()", "[]", "{}", "\"\"", "''"]
 auto_indent = true
-trim_trailing_whitespace = false # Remove trailing spaces and tabs on every line when saving.
-ensure_final_newline = false     # End the file with a line break when saving.
+trim_trailing_whitespace = true  # Remove trailing spaces and tabs on every line when saving.
+trim_final_newline = true        # Remove every line break at the end of the file when saving.
+ensure_final_newline = true      # End the file with a line break when saving, if it lacks one.
 format_on_save = false           # Run the formatter first. Save waits for it; a failure still saves.
 
 [go]

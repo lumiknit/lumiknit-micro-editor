@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    app::commands::find,
-    keymap::{Key, Keymap, KeymapConfig},
-};
+use crate::keymap::{Key, Keymap, KeymapConfig};
 use crossterm::event::KeyModifiers;
 
 fn motion(input: &mut LineInput, motion: Motion, select: bool) {
@@ -206,7 +203,7 @@ fn alt_j_moves_the_list_and_shift_left_selects_in_the_input() {
     let keymap = keymap();
     let alt_j = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT);
     let commands = bound(&keymap, alt_j).unwrap();
-    assert!(commands == [find("nav:down").unwrap()]);
+    assert!(commands == [Cmd::NavDown]);
     assert_eq!(commands[0].input(), Some(InputAction::Rows(1)));
 
     let mut input = LineInput::from("abc");
@@ -234,18 +231,15 @@ fn unbound_keys_type_and_backspace_deletes() {
 
 #[test]
 fn commands_the_input_does_not_use_have_no_input_action() {
-    assert_eq!(find("app:palette").unwrap().input(), None);
-    assert_eq!(find("edit:newline").unwrap().input(), None);
+    assert_eq!(Cmd::AppPalette.input(), None);
+    assert_eq!(Cmd::EditNewline.input(), None);
     assert_eq!(
-        find("edit:select_all").unwrap().input(),
+        Cmd::EditSelectAll.input(),
         Some(InputAction::Text(TextAction::SelectAll))
     );
+    assert_eq!(Cmd::NavPageDown.input(), Some(InputAction::Rows(PAGE_ROWS)));
     assert_eq!(
-        find("nav:page_down").unwrap().input(),
-        Some(InputAction::Rows(PAGE_ROWS))
-    );
-    assert_eq!(
-        find("edit:select_word_left").unwrap().input(),
+        Cmd::EditSelectWordLeft.input(),
         Some(InputAction::Text(TextAction::Move {
             motion: Motion::WordLeft,
             select: true

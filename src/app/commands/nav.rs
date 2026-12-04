@@ -1,10 +1,8 @@
 //! Cursor movement, selection, jumps, paging, and the palettes.
 
-use super::{Def, PLAIN};
 use crate::{
-    app::{App, PromptKind},
+    app::App,
     buffer::{Direction, Selection},
-    popup::input::{HALF_PAGE_ROWS, InputAction, Motion, PAGE_ROWS, TextAction},
     textutil::parse_location,
 };
 use ropey::Rope;
@@ -15,7 +13,7 @@ use std::{
 
 /// Rows of the active pane that `nav:window_*` can put the cursor on.
 #[derive(Clone, Copy)]
-enum WindowRow {
+pub(super) enum WindowRow {
     Top,
     Center,
     Bottom,
@@ -149,7 +147,7 @@ impl App {
 
     /// Moves the cursor to the top, middle, or bottom visible line of the active pane. The
     /// cursor goes to the start of that line.
-    fn goto_window_row(&mut self, row: WindowRow) -> Result<(), String> {
+    pub(super) fn goto_window_row(&mut self, row: WindowRow) -> Result<(), String> {
         let view = self.active_view();
         let top = view.top_line();
         let height = view.text_height.max(1);
@@ -167,7 +165,7 @@ impl App {
     /// `nav:open_under_cursor`: opens the URL or the file path, with optional `:line:col`,
     /// that the selection or the text under the cursor names. Relative paths are taken from
     /// the buffer's folder.
-    fn open_under_cursor(&mut self) -> Result<(), String> {
+    pub(super) fn open_under_cursor(&mut self) -> Result<(), String> {
         let buffer = self.buffer();
         let head = buffer.selections()[0].head;
         let target = if buffer.has_selection() {
@@ -212,7 +210,7 @@ impl App {
     }
 
     /// `nav:last_change`: the cursor goes to where the last edit in this buffer left it.
-    fn goto_last_change(&mut self) -> Result<(), String> {
+    pub(super) fn goto_last_change(&mut self) -> Result<(), String> {
         let Some(offset) = self.documents[self.active_document()].last_change else {
             return Err("No edits in this buffer".into());
         };
@@ -224,7 +222,7 @@ impl App {
     }
 
     /// Wrap width for vertical and word motions in the active pane, or `None` for no wrap.
-    fn motion_wrap(&mut self) -> Option<usize> {
+    pub(super) fn motion_wrap(&mut self) -> Option<usize> {
         let width = self.active_view().text_width;
         (self.panes.comparison.is_none() && self.config.settings.view.wrap && width > 0)
             .then_some(width)
@@ -232,7 +230,7 @@ impl App {
 
     /// Moves every cursor. Extending keeps the anchor. Jumps to the buffer start or end
     /// are recorded in the jump history.
-    fn move_by(&mut self, direction: Direction, extend: bool) -> Result<(), String> {
+    pub(super) fn move_by(&mut self, direction: Direction, extend: bool) -> Result<(), String> {
         let previous = (!extend && matches!(direction, Direction::Start | Direction::End))
             .then(|| self.location());
         let wrap = self.motion_wrap();
@@ -245,7 +243,7 @@ impl App {
     }
 
     /// Page motion. A page is the visible height, or half of it.
-    fn move_page(&mut self, down: bool, half: bool, extend: bool) -> Result<(), String> {
+    pub(super) fn move_page(&mut self, down: bool, half: bool, extend: bool) -> Result<(), String> {
         let height = self.active_view().text_height.max(1);
         let lines = if half { (height / 2).max(1) } else { height };
         let wrap = self.motion_wrap();
@@ -255,7 +253,7 @@ impl App {
     }
 
     /// `nav:matching_bracket`: moves to the bracket that pairs with the one at the cursor.
-    fn goto_matching_bracket(&mut self) -> Result<(), String> {
+    pub(super) fn goto_matching_bracket(&mut self) -> Result<(), String> {
         let Some(target) = self.buffer().matching_bracket() else {
             return Err("No matching bracket".into());
         };
@@ -267,7 +265,7 @@ impl App {
 
     /// `ts:smart_expand`: grows each selection to the next enclosing syntax node. The
     /// previous selections are kept so `ts:smart_shrink` can go back.
-    fn smart_expand(&mut self) -> Result<(), String> {
+    pub(super) fn smart_expand(&mut self) -> Result<(), String> {
         if self.showing_saved(self.active_pane()) {
             return Err("Tree-sitter grammar unavailable for this buffer".into());
         }
@@ -309,7 +307,7 @@ impl App {
 
     /// `ts:smart_shrink`: undoes the last `ts:smart_expand`. It works only while the
     /// selection is still the one that expansion produced.
-    fn smart_shrink(&mut self) -> Result<(), String> {
+    pub(super) fn smart_shrink(&mut self) -> Result<(), String> {
         let current = self.buffer().selections().to_vec();
         match self.expand_stack.last() {
             Some((expanded, _)) if *expanded == current => {}
@@ -327,158 +325,12 @@ impl App {
     }
 
     /// `edit:select_line`: selects the cursor line, or grows a whole-line selection by one.
-    fn select_line(&mut self) -> Result<(), String> {
+    pub(super) fn select_line(&mut self) -> Result<(), String> {
         self.buffer_mut().select_lines();
         self.focus_cursor();
         Ok(())
     }
 }
-
-pub const COMMANDS: &[Def] = &[
-    Def {
-        id: "nav:jump_back",
-        run: |app| app.traverse_history(false),
-        ..PLAIN
-    },
-    Def {
-        id: "nav:jump_forward",
-        run: |app| app.traverse_history(true),
-        ..PLAIN
-    },
-    Def {
-        id: "nav:goto_line",
-        label: Some("Go to Line…"),
-        run: |app| {
-            app.prompt(PromptKind::GotoLine);
-            Ok(())
-        },
-        ..PLAIN
-    },
-    Def {
-        id: "nav:goto_column",
-        label: Some("Go to Column…"),
-        run: |app| {
-            app.prompt(PromptKind::GotoColumn);
-            Ok(())
-        },
-        ..PLAIN
-    },
-    Def {
-        id: "nav:window_top",
-        label: Some("Cursor to Window Top"),
-        run: |app| app.goto_window_row(WindowRow::Top),
-        ..PLAIN
-    },
-    Def {
-        id: "nav:window_center",
-        label: Some("Cursor to Window Center"),
-        run: |app| app.goto_window_row(WindowRow::Center),
-        ..PLAIN
-    },
-    Def {
-        id: "nav:window_bottom",
-        label: Some("Cursor to Window Bottom"),
-        run: |app| app.goto_window_row(WindowRow::Bottom),
-        ..PLAIN
-    },
-    Def {
-        id: "nav:open_under_cursor",
-        label: Some("Open Path or URL Under Cursor"),
-        run: |app| app.open_under_cursor(),
-        ..PLAIN
-    },
-    Def {
-        id: "nav:last_change",
-        label: Some("Go to Last Change"),
-        run: |app| app.goto_last_change(),
-        ..PLAIN
-    },
-    Def {
-        id: "nav:goto_palette",
-        label: Some("Go to File or Buffer…"),
-        run: |app| app.goto_palette(""),
-        ..PLAIN
-    },
-    Def {
-        id: "app:palette",
-        label: Some("Command Palette"),
-        run: |app| app.goto_palette(">"),
-        ..PLAIN
-    },
-    Def {
-        id: "nav:live_grep",
-        label: Some("Live Grep"),
-        run: |app| app.goto_palette("/"),
-        ..PLAIN
-    },
-    Def {
-        id: "ts:smart_expand",
-        label: Some("Expand Syntax Selection"),
-        run: |app| app.smart_expand(),
-        ..PLAIN
-    },
-    Def {
-        id: "ts:smart_shrink",
-        label: Some("Shrink Syntax Selection"),
-        run: |app| app.smart_shrink(),
-        ..PLAIN
-    },
-    Def {
-        id: "nav:matching_bracket",
-        run: |app| app.goto_matching_bracket(),
-        ..PLAIN
-    },
-    Def {
-        id: "edit:select_line",
-        run: |app| app.select_line(),
-        input: Some(InputAction::Text(TextAction::SelectAll)),
-        ..PLAIN
-    },
-];
-
-/// Expands to the motion table: each motion as `nav:NAME` (moves the cursor) and
-/// `edit:select_NAME` (extends the selection), and each paging motion the same way.
-/// Entries keep this order, which is the order `commands::all` reports them in.
-/// `$input` is what the command does in a one-line input. The selecting twin does the same
-/// with the selection extended.
-macro_rules! motion_table {
-    (
-        motions { $( $name:literal => $dir:expr, $input:expr ),* $(,)? }
-        pages { $( $page:literal => ($down:expr, $half:expr), $rows:expr ),* $(,)? }
-    ) => {
-        &[
-            $( Def { id: concat!("nav:", $name), run: |app| app.move_by($dir, false), input: Some($input), ..PLAIN }, )*
-            $( Def { id: concat!("nav:", $page), run: |app| app.move_page($down, $half, false), input: Some($rows), ..PLAIN }, )*
-            $( Def { id: concat!("edit:select_", $name), run: |app| app.move_by($dir, true), input: Some($input.selecting()), ..PLAIN }, )*
-            $( Def { id: concat!("edit:select_", $page), run: |app| app.move_page($down, $half, true), input: Some($rows), ..PLAIN }, )*
-        ]
-    };
-}
-
-/// Cursor motions and their selecting twins. Registered right after `COMMANDS`.
-pub const MOTIONS: &[Def] = motion_table! {
-    motions {
-        "left" => Direction::Left, InputAction::move_cursor(Motion::Left),
-        "right" => Direction::Right, InputAction::move_cursor(Motion::Right),
-        "up" => Direction::Up, InputAction::Rows(-1),
-        "down" => Direction::Down, InputAction::Rows(1),
-        "line_start" => Direction::LineStart, InputAction::move_cursor(Motion::LineStart),
-        "smart_line_start" => Direction::SmartLineStart, InputAction::move_cursor(Motion::SmartStart),
-        "line_end" => Direction::LineEnd, InputAction::move_cursor(Motion::LineEnd),
-        "buffer_start" => Direction::Start, InputAction::move_cursor(Motion::LineStart),
-        "buffer_end" => Direction::End, InputAction::move_cursor(Motion::LineEnd),
-        "word_left" => Direction::WordLeft, InputAction::move_cursor(Motion::WordLeft),
-        "word_right" => Direction::WordRight, InputAction::move_cursor(Motion::WordRight),
-        "subword_left" => Direction::SubwordLeft, InputAction::move_cursor(Motion::SubwordLeft),
-        "subword_right" => Direction::SubwordRight, InputAction::move_cursor(Motion::SubwordRight),
-    }
-    pages {
-        "page_up" => (false, false), InputAction::Rows(-PAGE_ROWS),
-        "page_down" => (true, false), InputAction::Rows(PAGE_ROWS),
-        "half_page_up" => (false, true), InputAction::Rows(-HALF_PAGE_ROWS),
-        "half_page_down" => (true, true), InputAction::Rows(HALF_PAGE_ROWS),
-    }
-};
 
 #[cfg(test)]
 mod tests;

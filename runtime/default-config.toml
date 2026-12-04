@@ -25,7 +25,9 @@ auto_detect_indent = true # Detect tabs or 2..=8 spaces when opening or reloadin
 #auto_pairs = ["()", "[]", "{}"] # Two-character pairs. [] disables pairing.
 #auto_indent = true          # Copy the indentation when inserting a new line.
 #trim_trailing_whitespace = true # Remove trailing spaces and tabs on every line when saving.
-#ensure_final_newline = true     # End the file with a line break when saving.
+#trim_final_newline = true       # Remove every line break at the end of the file when saving. Runs first.
+#ensure_final_newline = true     # End the file with a line break when saving, if it lacks one.
+#                                # Both on: the file ends with exactly one line break.
 #format_on_save = true           # Run the formatter first. Save waits; a failure still saves.
 #
 #[languages.go]

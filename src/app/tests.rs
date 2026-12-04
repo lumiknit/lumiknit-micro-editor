@@ -1,4 +1,4 @@
-use super::{Clipboard, builtin};
+use super::{Clipboard, Cmd};
 
 #[test]
 fn opening_a_folder_shows_the_explorer_rooted_there() {
@@ -60,11 +60,11 @@ fn set_language_overrides_the_file_name_until_detect_is_chosen() {
 #[test]
 fn read_only_report_refuses_edits_but_still_copies() {
     let mut app = super::App::report("Report".into(), "guide.md".into(), "hello\n".into()).unwrap();
-    app.run([const { builtin("edit:select_all") }]);
-    app.run([const { builtin("edit:delete") }]);
-    app.run([const { builtin("edit:cut") }]);
-    app.run([const { builtin("edit:tab") }]);
+    app.run([Cmd::EditSelectAll]);
+    app.run([Cmd::EditDelete]);
+    app.run([Cmd::EditCut]);
+    app.run([Cmd::EditTab]);
     assert_eq!(app.buffer().text().to_string(), "hello\n");
-    app.run([const { builtin("edit:copy") }]);
+    app.run([Cmd::EditCopy]);
     assert_eq!(app.clipboard.memory.as_deref(), Some("hello\n"));
 }

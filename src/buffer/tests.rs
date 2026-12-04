@@ -763,10 +763,51 @@ fn save_hooks_trim_trailing_whitespace_and_add_a_final_newline_in_one_step() {
 
 #[test]
 fn save_hooks_do_nothing_unless_enabled() {
-    let mut buffer = buffer_with("a  ");
+    let mut buffer = buffer_with("a  \n\n");
+    buffer.configure_editing(
+        EditingOptions {
+            trim_trailing_whitespace: Some(false),
+            trim_final_newline: Some(false),
+            ensure_final_newline: Some(false),
+            ..EditingOptions::default()
+        },
+        true,
+    );
     assert!(buffer.save_hooks(10).is_none());
     assert!(!buffer.format_on_save());
-    assert_eq!(buffer.text().to_string(), "a  ");
+    assert_eq!(buffer.text().to_string(), "a  \n\n");
+}
+
+#[test]
+fn save_hooks_final_newline_modes() {
+    // (input, trim_final, ensure_final, expected); `None` means the save changes nothing.
+    let cases: [(&str, bool, bool, Option<&str>); 9] = [
+        ("a\n\n", false, false, None),
+        ("a\n\n", true, false, Some("a")),
+        ("a\n\n", false, true, None),
+        ("a\n\n", true, true, Some("a\n")),
+        ("a", false, true, Some("a\n")),
+        ("a", true, false, None),
+        ("a\r\n\r\n", true, true, Some("a\r\n")),
+        ("\n\n", true, true, Some("\n")),
+        ("\n\n", true, false, Some("")),
+    ];
+    for (input, trim_final, ensure_final, expected) in cases {
+        let mut buffer = buffer_with(input);
+        buffer.crlf = input.contains("\r\n");
+        buffer.configure_editing(
+            EditingOptions {
+                trim_final_newline: Some(trim_final),
+                ensure_final_newline: Some(ensure_final),
+                ..EditingOptions::default()
+            },
+            true,
+        );
+        let changed = buffer.save_hooks(10).is_some();
+        let expected_text = expected.unwrap_or(input);
+        assert_eq!(buffer.text().to_string(), expected_text, "input {input:?}");
+        assert_eq!(changed, expected.is_some(), "input {input:?}");
+    }
 }
 
 #[test]

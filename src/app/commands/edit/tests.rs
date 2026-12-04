@@ -1,5 +1,5 @@
 use super::*;
-use crate::app::{NoticeLevel, commands::builtin};
+use crate::app::{NoticeLevel, commands::Cmd};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::Path;
 
@@ -101,7 +101,7 @@ fn copy_pos_command_and_keybinding_copy_to_clipboard_and_notify() {
 
     let mut app = App::for_tests(vec![file.clone()]);
     app.buffer_mut().set_selections(vec![Selection::cursor(8)]); // line 2, col 3
-    app.run([const { builtin("edit:copy_pos") }]);
+    app.run([Cmd::EditCopyPos]);
 
     let expected_path = {
         let cwd = std::env::current_dir().ok();
@@ -116,17 +116,79 @@ fn copy_pos_command_and_keybinding_copy_to_clipboard_and_notify() {
     assert_eq!(notice.level, NoticeLevel::Info);
     assert_eq!(notice.text, format!("Copied {expected}"));
 
-    // Also test via ^T -> ^C keybinding on an unnamed buffer.
+    // ^T -> ^Shift+C on an unnamed buffer copies the position range.
     let mut unnamed_app = App::for_tests(Vec::new());
     unnamed_app.paste("first\nsecond");
     unnamed_app
         .buffer_mut()
         .set_selections(vec![Selection { anchor: 0, head: 5 }]);
     unnamed_app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
-    unnamed_app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    unnamed_app.key(KeyEvent::new(
+        KeyCode::Char('C'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
     assert_eq!(unnamed_app.clipboard.memory.as_deref(), Some("1:1..1:6"));
     assert_eq!(
         unnamed_app.latest_notice().map(|n| n.text.as_str()),
         Some("Copied 1:1..1:6")
     );
+
+    // ^T -> ^C copies the line reference instead.
+    let mut line_app = App::for_tests(Vec::new());
+    line_app.paste("first\nsecond");
+    line_app
+        .buffer_mut()
+        .set_selections(vec![Selection { anchor: 0, head: 5 }]);
+    line_app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+    line_app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert_eq!(line_app.clipboard.memory.as_deref(), Some("1"));
+    assert_eq!(
+        line_app.latest_notice().map(|n| n.text.as_str()),
+        Some("Copied 1")
+    );
+}
+
+#[test]
+fn format_lines_uses_line_or_line_range_without_columns() {
+    let cwd = Path::new("/repo");
+    let mut buffer = buffer_with_text(
+        Some(PathBuf::from("/repo/a.md")),
+        "one\ntwo\nthree\nfour\nfive\n",
+    );
+
+    // Cursor on line 2 (any column).
+    buffer.set_selections(vec![Selection::cursor(5)]);
+    assert_eq!(format_buffer_lines(&buffer, Some(cwd)), "a.md:2");
+
+    // Selection from line 2 to line 4.
+    let line4_mid = buffer.text().line_to_char(3) + 2;
+    buffer.set_selections(vec![Selection {
+        anchor: 5,
+        head: line4_mid,
+    }]);
+    assert_eq!(format_buffer_lines(&buffer, Some(cwd)), "a.md:2-4");
+
+    // Selection ending at column 1 of line 5 does not include line 5.
+    let line5_start = buffer.text().line_to_char(4);
+    buffer.set_selections(vec![Selection {
+        anchor: 5,
+        head: line5_start,
+    }]);
+    assert_eq!(format_buffer_lines(&buffer, Some(cwd)), "a.md:2-4");
+
+    // Single-line selection collapses to one line.
+    buffer.set_selections(vec![Selection { anchor: 4, head: 7 }]);
+    assert_eq!(format_buffer_lines(&buffer, Some(cwd)), "a.md:2");
+
+    // Multiple cursors on the same line are deduplicated; distinct lines are joined.
+    buffer.set_selections(vec![
+        Selection::cursor(0),
+        Selection::cursor(1),
+        Selection::cursor(4),
+    ]);
+    assert_eq!(format_buffer_lines(&buffer, Some(cwd)), "a.md:1,a.md:2");
+
+    // Unnamed buffer has no path prefix.
+    let unnamed = buffer_with_text(None, "x\ny\n");
+    assert_eq!(format_buffer_lines(&unnamed, Some(cwd)), "1");
 }

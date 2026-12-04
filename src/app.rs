@@ -17,7 +17,7 @@ use std::{
     rc::Rc,
 };
 pub(crate) mod commands;
-use commands::{Cmd, builtin};
+use commands::Cmd;
 mod completion;
 pub use completion::Completion;
 mod document;

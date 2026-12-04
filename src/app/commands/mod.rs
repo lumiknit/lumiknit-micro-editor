@@ -1,7 +1,8 @@
-//! Command registry. Every command is one [`Def`] in a category table. This module joins
-//! the tables and resolves names to compact command indexes.
+//! Command registry. Every built-in command is a variant of [`Cmd`] with its [`Def`], all
+//! declared in `table.rs`. Keymaps and the palette name commands by id at runtime, so this
+//! module also resolves those strings.
 //!
-//! To add a command, add a `Def` to the matching category file. Its id must be unique,
+//! To add a command, add a variant and its `Def` to `table.rs`. The id must be unique,
 //! `category:snake_case`, and the label is generated from the id unless `label` is set.
 //! The category files are child modules of `app`, so a command can call private `App`
 //! helpers directly.
@@ -13,9 +14,10 @@ pub(super) mod edit;
 pub(super) mod file;
 mod lsp;
 mod nav;
-mod search;
-mod shell;
-mod ui;
+mod table;
+
+pub use table::Cmd;
+use table::DEFS;
 
 /// One command. Keymaps, the palette, and `lu --commands` all read this.
 #[derive(Clone, Copy)]
@@ -52,13 +54,9 @@ impl Def {
     }
 }
 
-/// An index into the static command table. Keymaps resolve names when compiled.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Cmd(u16);
-
 impl Cmd {
     fn def(self) -> &'static Def {
-        &DEFS[usize::from(self.0)]
+        &DEFS[self as usize]
     }
 
     pub fn id(self) -> &'static str {
@@ -66,17 +64,8 @@ impl Cmd {
     }
 
     pub fn clears_warnings(self) -> bool {
-        static CLEARS_WARNINGS: [bool; COUNT] = {
-            let mut flags = [false; COUNT];
-            let mut i = 0;
-            while i < COUNT {
-                let name = DEFS[i].id.as_bytes();
-                flags[i] = starts_with(name, b"nav:") || starts_with(name, b"edit:select");
-                i += 1;
-            }
-            flags
-        };
-        CLEARS_WARNINGS[usize::from(self.0)]
+        let id = self.id();
+        id.starts_with("nav:") || id.starts_with("edit:select")
     }
 
     pub fn label(self) -> Cow<'static, str> {
@@ -101,56 +90,9 @@ impl Cmd {
     }
 }
 
-const TABLES: [&[Def]; 8] = [
-    file::COMMANDS,
-    edit::COMMANDS,
-    nav::COMMANDS,
-    nav::MOTIONS,
-    search::COMMANDS,
-    shell::COMMANDS,
-    ui::COMMANDS,
-    lsp::COMMANDS,
-];
-
-const COUNT: usize = {
-    let mut count = 0;
-    let mut i = 0;
-    while i < TABLES.len() {
-        count += TABLES[i].len();
-        i += 1;
-    }
-    assert!(count <= u16::MAX as usize + 1);
-    count
-};
-
-static DEFS: [Def; COUNT] = {
-    let mut defs = [PLAIN; COUNT];
-    let mut offset = 0;
-    let mut table = 0;
-    while table < TABLES.len() {
-        let mut i = 0;
-        while i < TABLES[table].len() {
-            defs[offset] = TABLES[table][i];
-            offset += 1;
-            i += 1;
-        }
-        table += 1;
-    }
-    defs
-};
-
 /// Every command, in table order.
 pub fn all() -> &'static [Cmd] {
-    static ALL: [Cmd; COUNT] = {
-        let mut all = [Cmd(0); COUNT];
-        let mut i = 0;
-        while i < COUNT {
-            all[i] = Cmd(i as u16);
-            i += 1;
-        }
-        all
-    };
-    &ALL
+    Cmd::ALL
 }
 
 /// Looks up a config or palette name by its exact id, such as `file:save`.
@@ -165,33 +107,6 @@ pub fn lookup(id: &str) -> Option<Cmd> {
 /// Like [`lookup`], with the error text used for bad config entries.
 pub fn find(id: &str) -> Result<Cmd, String> {
     lookup(id).ok_or_else(|| format!("Unknown command: {id}"))
-}
-
-/// Resolves an editor-owned command at compile time in a const context.
-pub(crate) const fn builtin(id: &str) -> Cmd {
-    let mut i = 0;
-    while i < COUNT {
-        let candidate = DEFS[i].id.as_bytes();
-        if candidate.len() == id.len() && starts_with(candidate, id.as_bytes()) {
-            return Cmd(i as u16);
-        }
-        i += 1;
-    }
-    panic!("unknown built-in command");
-}
-
-const fn starts_with(bytes: &[u8], prefix: &[u8]) -> bool {
-    if bytes.len() < prefix.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < prefix.len() {
-        if bytes[i] != prefix[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
 }
 
 /// `buffer:close` becomes `Buffer: Close`.

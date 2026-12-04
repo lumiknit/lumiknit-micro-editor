@@ -341,6 +341,12 @@ impl TextStyle {
             underline: other.underline.or(self.underline),
         }
     }
+    /// The same style with reverse video on. Its `fg` then shows as the background.
+    pub fn with_reverse(mut self) -> Self {
+        self.modifiers |= Modifier::Reversed.bit();
+        self
+    }
+
     pub fn write(self, out: &mut impl Write) -> io::Result<()> {
         self.write_sgr(out, !Colored::ansi_color_disabled_memoized())
     }

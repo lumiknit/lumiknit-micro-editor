@@ -127,6 +127,7 @@ pub struct LanguageOptions {
     comment: Option<String>,
     block_comment: Option<(String, String)>,
     trim_trailing_whitespace: Option<bool>,
+    trim_final_newline: Option<bool>,
     ensure_final_newline: Option<bool>,
     format_on_save: Option<bool>,
     lsp: Option<crate::lsp::ServerOverride>,
@@ -143,6 +144,7 @@ impl LanguageOptions {
             comment: self.comment.clone(),
             block_comment: self.block_comment.clone(),
             trim_trailing_whitespace: self.trim_trailing_whitespace,
+            trim_final_newline: self.trim_final_newline,
             ensure_final_newline: self.ensure_final_newline,
             format_on_save: self.format_on_save,
         }

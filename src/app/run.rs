@@ -14,7 +14,7 @@ impl App {
                 break;
             };
             // Consecutive backspaces share one undo group.
-            if command != const { builtin("edit:backspace") } {
+            if command != Cmd::EditBackspace {
                 self.buffer_mut().break_group();
             }
             if command.clears_warnings() {

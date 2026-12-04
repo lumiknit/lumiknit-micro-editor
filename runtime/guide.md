@@ -322,8 +322,9 @@ undo step, before the file is written:
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `trim_trailing_whitespace` | `false` | Remove trailing spaces and tabs from every line. |
-| `ensure_final_newline` | `false` | End the file with a line break (CRLF in a CRLF file). |
+| `trim_trailing_whitespace` | `true` | Remove trailing spaces and tabs from every line. |
+| `trim_final_newline` | `true` | Remove every line break at the end of the file. Runs before `ensure_final_newline`. |
+| `ensure_final_newline` | `true` | End the file with a line break (CRLF in a CRLF file) if it lacks one. Both on: exactly one line break. |
 | `format_on_save` | `false` | Run the buffer's formatter first (the same one as Format Document). |
 
 Set them in `[languages.default]` for all files, or in `[languages.NAME]` for one language. With
@@ -570,7 +571,7 @@ applies to one. They accept:
 - `auto_pairs`: an array of two-character pairs such as `["()", "[]", "\"\""]`. `[]`
   turns pairing off.
 - `comment`, `block_comment` (`["open", "close"]`)
-- `trim_trailing_whitespace`, `ensure_final_newline`, `format_on_save`
+- `trim_trailing_whitespace`, `trim_final_newline`, `ensure_final_newline`, `format_on_save`
 - `formatter` (`command`, `args`, `enabled`) and `lsp` (see the Language section)
 
 Only `[languages.NAME]` can name a language's files and grammar: `grammar`, `suffixes`,

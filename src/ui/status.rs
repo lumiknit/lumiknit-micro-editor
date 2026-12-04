@@ -1,6 +1,6 @@
 use super::screen::{Row, Style};
 use crate::{
-    app::{App, buffer_marker, commands::builtin},
+    app::{App, buffer_marker, commands::Cmd},
     buffer::Buffer,
     config::StatusItem,
     editing::Indentation,
@@ -79,7 +79,7 @@ pub(super) fn status_row(
                     StatusItem::IndentStyle => Entry::plain(indent_text(buffer.indentation())),
                     StatusItem::GotoPalette => Entry::plain(format!(
                         "{} Go to",
-                        app.shortcut(const { builtin("nav:goto_palette") }, selected)?
+                        app.shortcut(Cmd::NavGotoPalette, selected)?
                     )),
                     StatusItem::Lsp => lsp_entry(app)?,
                     StatusItem::Diagnostics => diagnostics_entry(app, pane)?,
@@ -284,14 +284,22 @@ fn diagnostics_entry(app: &App, pane: usize) -> Option<Entry> {
     }
     let mut parts = Vec::new();
     if errors > 0 {
-        let style = app.theme().style("diagnostic.error").map(Style::Themed);
+        // The status row is reverse video. Reverse here too, so the theme's fg shows as the
+        // background, as it does for the rest of the row.
+        let style = app
+            .theme()
+            .style("diagnostic.error")
+            .map(|style| Style::Themed(style.with_reverse()));
         parts.push((format!("E{errors}"), style));
     }
     if warnings > 0 {
         if errors > 0 {
             parts.push((" ".into(), None));
         }
-        let style = app.theme().style("diagnostic.warning").map(Style::Themed);
+        let style = app
+            .theme()
+            .style("diagnostic.warning")
+            .map(|style| Style::Themed(style.with_reverse()));
         parts.push((format!("W{warnings}"), style));
     }
     Some(Entry {

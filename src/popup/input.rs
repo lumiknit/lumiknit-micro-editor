@@ -6,7 +6,7 @@
 
 use super::TAB_WIDTH;
 use crate::{
-    app::commands::{Cmd, builtin},
+    app::commands::Cmd,
     keymap::text_input_char,
     textutil::{
         display_width, next_grapheme_boundary, prev_grapheme_boundary, subword_left, subword_right,
@@ -169,8 +169,8 @@ pub fn run_keys(input: &mut LineInput, bound: Option<&[Cmd]>, event: &KeyEvent) 
 /// Keys with no binding: typed text inserts, and Backspace and Delete run their commands.
 fn fallback(input: &mut LineInput, event: &KeyEvent) -> Keyed {
     let command = match event.code {
-        KeyCode::Backspace => const { builtin("edit:backspace") },
-        KeyCode::Delete => const { builtin("edit:delete") },
+        KeyCode::Backspace => Cmd::EditBackspace,
+        KeyCode::Delete => Cmd::EditDelete,
         _ => {
             let changed = match text_input_char(event) {
                 Some(ch) => input.insert(ch.encode_utf8(&mut [0; 4])),
