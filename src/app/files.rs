@@ -17,7 +17,7 @@ pub(crate) fn resolve_path(path: &Path) -> Result<PathBuf, String> {
         .ok()
         .and_then(|rest| env::var_os("HOME").map(|home| PathBuf::from(home).join(rest)));
     let path = expanded.as_deref().unwrap_or(path);
-    match fs::canonicalize(path) {
+    match crate::paths::canonicalize(path) {
         Ok(path) => Ok(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if fs::symlink_metadata(path).is_ok() {
@@ -30,7 +30,7 @@ pub(crate) fn resolve_path(path: &Path) -> Result<PathBuf, String> {
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
-            fs::canonicalize(parent)
+            crate::paths::canonicalize(parent)
                 .map(|parent| parent.join(name))
                 .map_err(|error| format!("{}: {error}", path.display()))
         }
@@ -40,6 +40,7 @@ pub(crate) fn resolve_path(path: &Path) -> Result<PathBuf, String> {
 
 /// Kind of a listed file, used to pick its theme style (`file_list.*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub enum FileKind {
     Directory,
     Symlink,

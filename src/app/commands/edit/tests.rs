@@ -105,7 +105,7 @@ fn copy_pos_command_and_keybinding_copy_to_clipboard_and_notify() {
 
     let expected_path = {
         let cwd = std::env::current_dir().ok();
-        let canonical = file.canonicalize().unwrap();
+        let canonical = crate::paths::canonicalize(&file).unwrap();
         relative_or_absolute_path(&canonical, cwd.as_deref())
             .to_string_lossy()
             .into_owned()

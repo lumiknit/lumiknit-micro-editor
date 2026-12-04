@@ -101,7 +101,7 @@ fn relative_or_absolute_path(path: &Path, cwd: Option<&Path>) -> PathBuf {
     {
         return rel.to_path_buf();
     }
-    if let Ok(canonical_cwd) = std::fs::canonicalize(cwd)
+    if let Ok(canonical_cwd) = crate::paths::canonicalize(cwd)
         && let Ok(rel) = path.strip_prefix(&canonical_cwd)
         && !rel.as_os_str().is_empty()
     {

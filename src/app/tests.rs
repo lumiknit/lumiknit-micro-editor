@@ -9,7 +9,7 @@ fn opening_a_folder_shows_the_explorer_rooted_there() {
         panic!("expected the explorer popup");
     };
     assert!(
-        matches!(&list.body, super::Body::Explorer(e) if e.root == dir.path().canonicalize().unwrap())
+        matches!(&list.body, super::Body::Explorer(e) if e.root == crate::paths::canonicalize(dir.path()).unwrap())
     );
     assert!(app.documents.iter().all(|d| d.buffer.path.is_none()));
 }

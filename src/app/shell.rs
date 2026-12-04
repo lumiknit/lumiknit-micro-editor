@@ -590,7 +590,7 @@ fn shell_command(cmd: &str) -> Process {
 }
 
 /// Stops a run: its process group (the shell and its children), then the child itself.
-fn kill_child(pid: u32, child: &Mutex<Child>) {
+fn kill_child(#[cfg_attr(not(unix), allow(unused_variables))] pid: u32, child: &Mutex<Child>) {
     #[cfg(unix)]
     {
         let _ = Process::new("kill")

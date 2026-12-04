@@ -1,4 +1,9 @@
-use std::{env, ffi::OsString, fs, path::PathBuf};
+use std::{
+    env,
+    ffi::OsString,
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 /// The app home directory. `LU_HOME` wins, then `$HOME/.lu`, then `%USERPROFILE%\.lu` on
 /// Windows. Without any of them there is no home, and the user must set `LU_HOME`.
@@ -56,4 +61,42 @@ pub fn has_execute_bits(metadata: &fs::Metadata) -> bool {
         let _ = metadata;
         false
     }
+}
+
+/// Canonicalizes `path` and, on Windows, drops the `\\?\` verbatim prefix when a normal
+/// drive or UNC path represents the same location.
+pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(path).map(strip_verbatim_prefix)
+}
+
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    use std::path::{Component, Prefix};
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return path;
+    };
+    let mut clean = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => PathBuf::from(format!("{}:\\", drive as char)),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut raw = OsString::from(r"\\");
+            raw.push(server);
+            raw.push(r"\");
+            raw.push(share);
+            raw.push(r"\");
+            PathBuf::from(raw)
+        }
+        _ => return path,
+    };
+    for component in components {
+        if component != Component::RootDir {
+            clean.push(component.as_os_str());
+        }
+    }
+    clean
+}
+
+#[cfg(not(windows))]
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
 }
