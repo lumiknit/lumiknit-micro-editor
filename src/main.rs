@@ -8,6 +8,7 @@ mod diff;
 mod edit;
 mod editing;
 mod keymap;
+mod lang_static;
 mod layout;
 mod lsp;
 mod navigation;

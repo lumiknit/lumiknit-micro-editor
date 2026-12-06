@@ -1,6 +1,6 @@
 [package]
 name = "lumiknit-micro-editor"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2024"
 
 [[bin]]
@@ -29,5 +29,12 @@ gix = { version = "0.91", default-features = false, features = ["basic", "dirwal
 
 [profile.release]
 opt-level = 3
+lto = "thin"
 strip = "symbols"
 panic = "abort"
+
+[profile.bloat]
+inherits = "release"
+strip = false
+lto = false
+codegen-units = 16

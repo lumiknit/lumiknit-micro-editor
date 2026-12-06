@@ -3,7 +3,6 @@ use crate::vcs;
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    process::Command,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -346,14 +345,6 @@ fn scan_workspace(current: PathBuf, hidden: bool) -> Listing {
 ///
 /// `core.fsmonitor` is turned off because git runs the program it names, and a repository
 /// that is merely opened can set it in its own `.git/config`.
-pub(crate) fn git_at(directory: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(directory)
-        .args(["-c", "core.fsmonitor=false"]);
-    cmd
-}
-
 pub(super) fn is_hidden(path: &Path) -> bool {
     path.components()
         .any(|part| part.as_os_str().to_string_lossy().starts_with('.'))

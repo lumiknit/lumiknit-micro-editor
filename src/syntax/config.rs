@@ -24,38 +24,8 @@ const IDENTITY_KEYS: [&str; 6] = [
     "highlights",
 ];
 
-#[derive(Deserialize)]
-struct Catalog {
-    helix: HelixSource,
-    grammar: Vec<CatalogGrammar>,
-    language: Vec<CatalogLanguage>,
-}
-
-#[derive(Deserialize)]
 pub struct HelixSource {
-    pub git: String,
     pub rev: String,
-}
-
-#[derive(Deserialize)]
-struct CatalogGrammar {
-    name: String,
-    source: GrammarSource,
-}
-
-#[derive(Deserialize)]
-struct CatalogLanguage {
-    name: String,
-    grammar: Option<String>,
-    #[serde(rename = "file-types", default)]
-    file_types: Vec<FileType>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum FileType {
-    Extension(String),
-    Glob { glob: String },
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -70,7 +40,9 @@ pub struct QuerySource {
 #[serde(deny_unknown_fields)]
 pub struct GrammarSource {
     pub wasm: Option<String>,
+    pub wasm_sha256: Option<String>,
     pub scm: Option<String>,
+    pub scm_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub git: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -99,7 +71,9 @@ impl GrammarSource {
 #[serde(default, deny_unknown_fields)]
 pub struct GrammarOverride {
     wasm: Option<String>,
+    wasm_sha256: Option<String>,
     scm: Option<String>,
+    scm_sha256: Option<String>,
     git: Option<String>,
     rev: Option<String>,
     subpath: Option<PathBuf>,
@@ -186,21 +160,23 @@ impl Languages {
         mut user: BTreeMap<String, toml::Table>,
         base: &Path,
     ) -> Result<Self, String> {
-        let catalog: Catalog = serde_json::from_str(include_str!("../../runtime/tree-sitter.json"))
-            .map_err(|error| format!("Default grammar catalog: {error}"))?;
         let mut result = Self {
-            helix: catalog.helix,
+            helix: HelixSource {
+                rev: crate::lang_static::HELIX_REV.to_owned(),
+            },
             grammars: BTreeMap::new(),
             helix_query_names: BTreeMap::new(),
             rules: BTreeMap::new(),
             base_editing: EditingOptions::default(),
         };
-        for grammar in catalog.grammar {
-            validate_name(&grammar.name)?;
+        for grammar in crate::lang_static::GRAMMARS {
+            validate_name(grammar.name)?;
             result
                 .helix_query_names
-                .insert(grammar.name.clone(), vec![grammar.name.clone()]);
-            result.grammars.insert(grammar.name, grammar.source);
+                .insert(grammar.name.to_owned(), vec![grammar.name.to_owned()]);
+            result
+                .grammars
+                .insert(grammar.name.to_owned(), static_grammar_source(grammar));
         }
         for (name, settings) in grammars {
             validate_name(&name)?;
@@ -208,24 +184,27 @@ impl Languages {
             validate_source(&name, &source)?;
             result.grammars.insert(name, source);
         }
-        for language in catalog.language {
-            let grammar = language.grammar.unwrap_or_else(|| language.name.clone());
+        for language in crate::lang_static::LANGUAGES {
+            let grammar = language.grammar.unwrap_or(language.name);
             if language.name != grammar
-                && let Some(names) = result.helix_query_names.get_mut(&grammar)
+                && let Some(names) = result.helix_query_names.get_mut(grammar)
             {
-                names.push(language.name.clone());
+                names.push(language.name.to_owned());
             }
             let mut rule = LanguageRule {
-                grammar: result.grammars.contains_key(&grammar).then_some(grammar),
+                grammar: result
+                    .grammars
+                    .contains_key(grammar)
+                    .then(|| grammar.to_owned()),
                 ..LanguageRule::default()
             };
-            for pattern in language.file_types {
-                match pattern {
-                    FileType::Extension(extension) => rule.suffixes.push(format!(".{extension}")),
-                    FileType::Glob { glob } => rule.globs.push(compile_glob(&glob)?),
-                }
+            for extension in language.extensions {
+                rule.suffixes.push(format!(".{extension}"));
             }
-            result.rules.insert(language.name, rule);
+            for glob in language.globs {
+                rule.globs.push(compile_glob(glob)?);
+            }
+            result.rules.insert(language.name.to_owned(), rule);
         }
         // A language that only the user names gets a rule of its own.
         let default_user = user.remove(DEFAULT_LANGUAGE);
@@ -239,16 +218,9 @@ impl Languages {
                 });
         }
 
-        let mut builtin: BTreeMap<String, toml::Table> =
-            toml::from_str(include_str!("../../runtime/language-defaults.toml"))
-                .map_err(|error| format!("Default language settings: {error}"))?;
-        let mut formatters: BTreeMap<String, toml::Table> =
-            toml::from_str(include_str!("../../runtime/formatters.toml"))
-                .map_err(|error| format!("Default formatters: {error}"))?;
         let (mut lsp_catalog, lsp_servers) = crate::lsp::catalog()?;
-
-        let mut shared = toml::Value::Table(builtin.remove(DEFAULT_LANGUAGE).unwrap_or_default());
-        if let Some(user_default) = default_user {
+        let has_default_user = default_user.is_some();
+        let shared = if let Some(user_default) = default_user {
             if let Some(key) = IDENTITY_KEYS
                 .iter()
                 .find(|key| user_default.contains_key(**key))
@@ -257,30 +229,77 @@ impl Languages {
                     "[languages.default] cannot set {key}; set it in [languages.NAME]"
                 ));
             }
+            let mut shared = toml::Value::Table(static_editing_table(
+                &crate::lang_static::DEFAULT_EDITING,
+            ));
             merge(&mut shared, toml::Value::Table(user_default));
-        }
-        let shared_options: LanguageOptions = shared
-            .clone()
-            .try_into()
-            .map_err(|error| format!("[languages.default]: {error}"))?;
-        result.base_editing = shared_options.editing();
+            let shared_options: LanguageOptions = shared
+                .clone()
+                .try_into()
+                .map_err(|error| format!("[languages.default]: {error}"))?;
+            result.base_editing = shared_options.editing();
+            Some(shared)
+        } else {
+            result.base_editing = static_editing_options(&crate::lang_static::DEFAULT_EDITING)?;
+            None
+        };
 
         let names: Vec<String> = result.rules.keys().cloned().collect();
         for name in names {
-            let mut layered = shared.clone();
-            let mut layer = builtin.remove(&name).unwrap_or_default();
-            if let Some(formatter) = formatters.remove(&name) {
-                layer.insert("formatter".into(), toml::Value::Table(formatter));
+            let user_table = user.remove(&name);
+            let static_lang = crate::lang_static::language(&name);
+            let catalog_lsp = lsp_catalog.remove(&name);
+            if !has_default_user && user_table.is_none() {
+                let rule = result
+                    .rules
+                    .get_mut(&name)
+                    .ok_or_else(|| format!("Language {name}: no rule"))?;
+                rule.lsp = catalog_lsp;
+                if let Some(lang) = static_lang {
+                    rule.editing = apply_static_editing(&result.base_editing, &lang.editing)?;
+                    rule.formatter = lang
+                        .formatter
+                        .map(|f| crate::app::FormatterConfig::from_preset(f.command, f.args));
+                } else {
+                    rule.editing = result.base_editing.clone();
+                }
+                continue;
             }
-            merge(&mut layered, toml::Value::Table(layer));
-            if let Some(table) = user.remove(&name) {
+
+            let mut layered = shared.clone().unwrap_or_else(|| {
+                toml::Value::Table(static_editing_table(&crate::lang_static::DEFAULT_EDITING))
+            });
+            if let Some(lang) = static_lang {
+                let mut layer = static_editing_table(&lang.editing);
+                if let Some(formatter) = lang.formatter {
+                    let mut fmt_table = toml::Table::new();
+                    fmt_table.insert(
+                        "command".into(),
+                        toml::Value::String(formatter.command.to_owned()),
+                    );
+                    if !formatter.args.is_empty() {
+                        fmt_table.insert(
+                            "args".into(),
+                            toml::Value::Array(
+                                formatter
+                                    .args
+                                    .iter()
+                                    .map(|arg| toml::Value::String((*arg).to_owned()))
+                                    .collect(),
+                            ),
+                        );
+                    }
+                    layer.insert("formatter".into(), toml::Value::Table(fmt_table));
+                }
+                merge(&mut layered, toml::Value::Table(layer));
+            }
+            if let Some(table) = user_table {
                 merge(&mut layered, toml::Value::Table(table));
             }
             let mut options: LanguageOptions = layered
                 .try_into()
                 .map_err(|error| format!("Language {name}: {error}"))?;
             let editing = options.editing();
-            let catalog_lsp = lsp_catalog.remove(&name);
             let rule = result
                 .rules
                 .get_mut(&name)
@@ -329,12 +348,6 @@ impl Languages {
             }
             rule.formatter = options.formatter;
             rule.editing = editing;
-        }
-        if let Some(name) = builtin.keys().next() {
-            return Err(format!("Default settings for unknown language {name}"));
-        }
-        if let Some(name) = formatters.keys().next() {
-            return Err(format!("Default formatter for unknown language {name}"));
         }
         Ok(result)
     }
@@ -491,7 +504,9 @@ fn override_grammar(old: Option<GrammarSource>, settings: GrammarOverride) -> Gr
         .unwrap_or_default();
     GrammarSource {
         wasm: settings.wasm,
+        wasm_sha256: settings.wasm_sha256,
         scm: settings.scm,
+        scm_sha256: settings.scm_sha256,
         git,
         rev,
         subpath: settings
@@ -507,6 +522,125 @@ fn override_grammar(old: Option<GrammarSource>, settings: GrammarOverride) -> Gr
             .query
             .or_else(|| old.and_then(|source| source.query)),
     }
+}
+
+fn static_grammar_source(grammar: &crate::lang_static::StaticGrammar) -> GrammarSource {
+    GrammarSource {
+        wasm: None,
+        wasm_sha256: None,
+        scm: None,
+        scm_sha256: None,
+        git: grammar.git.to_owned(),
+        rev: grammar.rev.to_owned(),
+        subpath: grammar.subpath.map(PathBuf::from),
+        symbol: grammar.symbol.map(str::to_owned),
+        highlights: grammar.highlights.map(PathBuf::from),
+        query: grammar.query.map(|q| QuerySource {
+            git: q.git.to_owned(),
+            rev: q.rev.to_owned(),
+            path: PathBuf::from(q.path),
+        }),
+    }
+}
+
+fn static_editing_options(
+    defaults: &crate::lang_static::StaticEditingDefaults,
+) -> Result<EditingOptions, String> {
+    apply_static_editing(&EditingOptions::default(), defaults)
+}
+
+fn apply_static_editing(
+    base: &EditingOptions,
+    overlay: &crate::lang_static::StaticEditingDefaults,
+) -> Result<EditingOptions, String> {
+    let tab_size = match overlay.tab_size {
+        Some(n) => Some(NonZeroUsize::new(n).ok_or("tab_size must be positive")?),
+        None => base.tab_size,
+    };
+    let auto_pairs = match overlay.auto_pairs {
+        Some(entries) => Some(AutoPairs::from_strs(entries)?),
+        None => base.auto_pairs.clone(),
+    };
+    Ok(EditingOptions {
+        indent_style: overlay
+            .indent_tabs
+            .map(|tabs| {
+                if tabs {
+                    IndentStyle::Tabs
+                } else {
+                    IndentStyle::Spaces
+                }
+            })
+            .or(base.indent_style),
+        tab_size,
+        auto_pairs,
+        auto_indent: overlay.auto_indent.or(base.auto_indent),
+        comment: overlay
+            .comment
+            .map(str::to_owned)
+            .or_else(|| base.comment.clone()),
+        block_comment: overlay
+            .block_comment
+            .map(|[open, close]| (open.to_owned(), close.to_owned()))
+            .or_else(|| base.block_comment.clone()),
+        trim_trailing_whitespace: overlay
+            .trim_trailing_whitespace
+            .or(base.trim_trailing_whitespace),
+        trim_final_newline: overlay.trim_final_newline.or(base.trim_final_newline),
+        ensure_final_newline: overlay.ensure_final_newline.or(base.ensure_final_newline),
+        format_on_save: overlay.format_on_save.or(base.format_on_save),
+    })
+}
+
+fn static_editing_table(defaults: &crate::lang_static::StaticEditingDefaults) -> toml::Table {
+    let mut table = toml::Table::new();
+    if let Some(tabs) = defaults.indent_tabs {
+        table.insert(
+            "indent_style".into(),
+            toml::Value::String(if tabs { "tabs" } else { "spaces" }.into()),
+        );
+    }
+    if let Some(tab_size) = defaults.tab_size {
+        table.insert("tab_size".into(), toml::Value::Integer(tab_size as i64));
+    }
+    if let Some(auto_pairs) = defaults.auto_pairs {
+        table.insert(
+            "auto_pairs".into(),
+            toml::Value::Array(
+                auto_pairs
+                    .iter()
+                    .map(|pair| toml::Value::String((*pair).to_owned()))
+                    .collect(),
+            ),
+        );
+    }
+    for (key, value) in [
+        ("auto_indent", defaults.auto_indent),
+        (
+            "trim_trailing_whitespace",
+            defaults.trim_trailing_whitespace,
+        ),
+        ("trim_final_newline", defaults.trim_final_newline),
+        ("ensure_final_newline", defaults.ensure_final_newline),
+        ("format_on_save", defaults.format_on_save),
+    ] {
+        if let Some(value) = value {
+            table.insert(key.into(), toml::Value::Boolean(value));
+        }
+    }
+    if let Some(comment) = defaults.comment {
+        table.insert("comment".into(), toml::Value::String(comment.to_owned()));
+    }
+    if let Some([open, close]) = defaults.block_comment {
+        table.insert(
+            "block_comment".into(),
+            toml::Value::Array(vec![
+                toml::Value::String(open.to_owned()),
+                toml::Value::String(close.to_owned()),
+            ]),
+        );
+    }
+    table
 }
 
 fn compile_glob(pattern: &str) -> Result<GlobMatcher, String> {
@@ -528,6 +662,46 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BuiltinQuerySource {
+    Auto,
+    Lu,
+    Helix,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BuiltinScm<'a> {
+    pub source: BuiltinQuerySource,
+    pub name: Option<&'a str>,
+}
+
+pub(super) fn parse_builtin_scm(value: &str) -> Option<BuiltinScm<'_>> {
+    for (prefix, source) in [
+        ("builtin", BuiltinQuerySource::Auto),
+        ("lu", BuiltinQuerySource::Lu),
+        ("helix", BuiltinQuerySource::Helix),
+    ] {
+        if value == prefix {
+            return Some(BuiltinScm { source, name: None });
+        }
+        if let Some(name) = value.strip_prefix(prefix).and_then(|s| s.strip_prefix(':')) {
+            return Some(BuiltinScm {
+                source,
+                name: Some(name),
+            });
+        }
+    }
+    None
+}
+
+fn valid_builtin_scm_name(name: &str) -> bool {
+    !name.is_empty()
+        && !matches!(name, "." | "..")
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-.+".contains(&byte))
+}
+
 fn validate_source(name: &str, source: &GrammarSource) -> Result<(), String> {
     if source.git.is_empty() != source.rev.is_empty() {
         return Err(format!("Grammar {name}: specify both git and rev"));
@@ -538,12 +712,52 @@ fn validate_source(name: &str, source: &GrammarSource) -> Result<(), String> {
     if source.scm.is_some() && source.wasm.is_none() {
         return Err(format!("Grammar {name}: scm requires wasm"));
     }
-    for (key, value) in [("wasm", &source.wasm), ("scm", &source.scm)] {
-        if let Some(value) = value
-            && !url::Url::parse(value).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+    if source.wasm_sha256.is_some() && source.wasm.is_none() {
+        return Err(format!("Grammar {name}: wasm_sha256 requires wasm"));
+    }
+    if source.scm_sha256.is_some()
+        && source
+            .scm
+            .as_deref()
+            .is_none_or(|scm| parse_builtin_scm(scm).is_some())
+    {
+        return Err(format!(
+            "Grammar {name}: scm_sha256 requires an HTTPS scm URL"
+        ));
+    }
+    if let Some(value) = &source.wasm
+        && !url::Url::parse(value).is_ok_and(|url| url.scheme() == "https")
+    {
+        return Err(format!("Grammar {name}: wasm must be an HTTPS URL"));
+    }
+    if let Some(value) = &source.scm {
+        match parse_builtin_scm(value) {
+            Some(BuiltinScm { name: None, .. }) => {}
+            Some(BuiltinScm {
+                name: Some(target), ..
+            }) => {
+                if !valid_builtin_scm_name(target) {
+                    return Err(format!("Grammar {name}: invalid built-in scm name"));
+                }
+            }
+            None => {
+                if !url::Url::parse(value).is_ok_and(|url| url.scheme() == "https") {
+                    return Err(format!(
+                        "Grammar {name}: scm must be an HTTPS URL, \"builtin\", \"lu\", or \"helix\""
+                    ));
+                }
+            }
+        }
+    }
+    for (key, value) in [
+        ("wasm_sha256", &source.wasm_sha256),
+        ("scm_sha256", &source.scm_sha256),
+    ] {
+        if let Some(digest) = value
+            && (digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
         {
             return Err(format!(
-                "Grammar {name}: {key} must be an HTTP or HTTPS URL"
+                "Grammar {name}: {key} must be a 64-character hex SHA-256 digest"
             ));
         }
     }

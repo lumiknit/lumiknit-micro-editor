@@ -442,11 +442,19 @@ impl KeyTables {
 /// user groups (`[keymap.groups.NAME]`), which merge over the built-in group of the same
 /// name, key by key.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct KeymapConfig {
     pub mount: Vec<String>,
-    #[serde(default)]
     pub groups: BTreeMap<String, KeyTables>,
+}
+
+impl Default for KeymapConfig {
+    fn default() -> Self {
+        Self {
+            mount: vec!["alty".into(), "core".into(), "user".into()],
+            groups: BTreeMap::new(),
+        }
+    }
 }
 
 /// Built-in groups by name.

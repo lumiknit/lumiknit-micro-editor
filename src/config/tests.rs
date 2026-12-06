@@ -1,19 +1,50 @@
 use super::*;
 
+const DEFAULT_CONFIG: &str = include_str!("../../runtime/default-config.toml");
+
 fn table(source: &str) -> toml::Table {
     toml::from_str(source).unwrap()
 }
 
 fn compile(user: toml::Table) -> Result<Config, String> {
-    Config::compile(Config::merge_user(user)?, Path::new("config.toml"))
+    let file: ConfigFile = toml::Value::Table(user)
+        .try_into()
+        .map_err(|error: toml::de::Error| error.to_string())?;
+    Config::compile(file, Path::new("config.toml"))
 }
 
 #[test]
 fn default_config_deserializes_with_every_field() {
     // Missing or unknown fields fail here, so the default file stays complete.
     let file: toml::Table = toml::from_str(DEFAULT_CONFIG).unwrap();
-    let file: Result<ConfigFile, _> = toml::Value::Table(file).try_into();
-    assert!(file.is_ok(), "{:?}", file.err().map(|e| e.to_string()));
+    let parsed: ConfigFile = toml::Value::Table(file).try_into().unwrap();
+    let defaults = ConfigFile::default();
+    assert_eq!(parsed.theme, defaults.theme);
+    assert_eq!(parsed.editor.undo_limit, defaults.editor.undo_limit);
+    assert_eq!(parsed.editor.atomic_save, defaults.editor.atomic_save);
+    assert_eq!(
+        parsed.editor.auto_detect_indent,
+        defaults.editor.auto_detect_indent
+    );
+    assert_eq!(parsed.view.wrap, defaults.view.wrap);
+    assert_eq!(parsed.view.gutter.error, defaults.view.gutter.error);
+    assert_eq!(parsed.ui.cursor_in, defaults.ui.cursor_in);
+    assert_eq!(
+        parsed.ui.status_bar_left.len(),
+        defaults.ui.status_bar_left.len()
+    );
+    assert_eq!(
+        parsed.ui.status_bar_right.len(),
+        defaults.ui.status_bar_right.len()
+    );
+    assert_eq!(parsed.autocomplete.enabled, defaults.autocomplete.enabled);
+    assert_eq!(
+        parsed.autocomplete.max_height,
+        defaults.autocomplete.max_height
+    );
+    assert_eq!(parsed.git.enabled, defaults.git.enabled);
+    assert_eq!(parsed.finder.preview_wrap, defaults.finder.preview_wrap);
+    assert_eq!(parsed.keymap.mount, defaults.keymap.mount);
 }
 
 #[test]

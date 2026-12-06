@@ -15,15 +15,25 @@ pub enum LineNumbers {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct ViewOptions {
     pub wrap: bool,
     pub line_numbers: LineNumbers,
     pub gutter: GutterOptions,
 }
 
+impl Default for ViewOptions {
+    fn default() -> Self {
+        Self {
+            wrap: true,
+            line_numbers: LineNumbers::Off,
+            gutter: GutterOptions::default(),
+        }
+    }
+}
+
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct GutterOptions {
     pub diagnostics: bool,
     pub diff: bool,
@@ -41,6 +51,22 @@ pub struct GutterOptions {
     pub modified: String,
     #[serde(deserialize_with = "gutter_glyph")]
     pub deleted: String,
+}
+
+impl Default for GutterOptions {
+    fn default() -> Self {
+        Self {
+            diagnostics: true,
+            diff: true,
+            error: "×".into(),
+            warning: "▲".into(),
+            info: "●".into(),
+            hint: "·".into(),
+            added: "▍".into(),
+            modified: "▍".into(),
+            deleted: "▔".into(),
+        }
+    }
 }
 
 fn gutter_glyph<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {

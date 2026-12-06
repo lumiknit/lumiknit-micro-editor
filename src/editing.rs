@@ -54,6 +54,24 @@ pub enum AutoPairs {
 }
 
 impl AutoPairs {
+    pub fn from_strs(entries: &[&str]) -> Result<Self, String> {
+        let mut pairs = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mut chars = entry.chars();
+            let (Some(open), Some(close), None) = (chars.next(), chars.next(), chars.next()) else {
+                return Err("auto_pairs entries must contain exactly two characters".into());
+            };
+            if [open, close]
+                .iter()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+            {
+                return Err("auto_pairs entries cannot contain control or whitespace".into());
+            }
+            pairs.push((open, close));
+        }
+        Ok(Self::Custom(pairs.into()))
+    }
+
     pub fn pairs(&self) -> &[(char, char)] {
         match self {
             Self::Standard => &STANDARD_PAIRS,

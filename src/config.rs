@@ -7,10 +7,6 @@ use crate::{
 use serde::Deserialize;
 use std::{collections::BTreeMap, fs, io, num::NonZeroUsize, path::Path};
 
-/// The built-in configuration. It is the base for every user config, and it is what
-/// `lu --config` prints. Every settings field must appear here.
-const DEFAULT_CONFIG: &str = include_str!("../runtime/default-config.toml");
-
 pub struct Settings {
     pub editor: EditorSettings,
     pub view: ViewOptions,
@@ -21,25 +17,52 @@ pub struct Settings {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct FinderOptions {
     /// Wrap the preview's long lines. When false, they are cut at the pane's edge.
     pub preview_wrap: bool,
 }
 
+impl Default for FinderOptions {
+    fn default() -> Self {
+        Self {
+            preview_wrap: false,
+        }
+    }
+}
+
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct AutocompleteOptions {
     pub enabled: bool,
     pub max_height: NonZeroUsize,
     pub border: bool,
 }
 
+impl Default for AutocompleteOptions {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_height: NonZeroUsize::new(6).unwrap(),
+            border: true,
+        }
+    }
+}
+
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct GitOptions {
     pub enabled: bool,
     pub gutter_base: GitBase,
+}
+
+impl Default for GitOptions {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            gutter_base: GitBase::Head,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -50,7 +73,7 @@ pub enum GitBase {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct UiOptions {
     pub cursor_in: usize,
     pub mouse: MouseOptions,
@@ -59,13 +82,41 @@ pub struct UiOptions {
     pub status_bar_right: Vec<StatusItem>,
 }
 
+impl Default for UiOptions {
+    fn default() -> Self {
+        Self {
+            cursor_in: 4,
+            mouse: MouseOptions::default(),
+            diagnostics: DiagnosticOptions::default(),
+            status_bar_left: vec![StatusItem::Path],
+            status_bar_right: vec![
+                StatusItem::Lsp,
+                StatusItem::Diagnostics,
+                StatusItem::Selections,
+                StatusItem::Format,
+                StatusItem::Pos,
+            ],
+        }
+    }
+}
+
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct DiagnosticOptions {
     pub popup: bool,
     pub minimum_severity: crate::lsp::Severity,
     /// Width of the diagnostic overlay in the top-right corner, in cells.
     pub max_width: usize,
+}
+
+impl Default for DiagnosticOptions {
+    fn default() -> Self {
+        Self {
+            popup: true,
+            minimum_severity: crate::lsp::Severity::Hint,
+            max_width: 50,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -93,15 +144,24 @@ pub enum StatusItem {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct MouseOptions {
     /// `None` means detect terminal support.
     pub enabled: Option<bool>,
     pub scroll_lines: usize,
 }
 
+impl Default for MouseOptions {
+    fn default() -> Self {
+        Self {
+            enabled: None,
+            scroll_lines: 3,
+        }
+    }
+}
+
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct EditorSettings {
     pub undo_limit: usize,
     /// Save through a temporary file and rename it over the target. When false, every save
@@ -110,10 +170,19 @@ pub struct EditorSettings {
     pub auto_detect_indent: bool,
 }
 
-/// The user file. Settings come from the merged default and user tables. The map
-/// tables are user-only and may be absent.
+impl Default for EditorSettings {
+    fn default() -> Self {
+        Self {
+            undo_limit: 2048,
+            atomic_save: true,
+            auto_detect_indent: true,
+        }
+    }
+}
+
+/// The user file. Missing fields fall back to `Default` values.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 struct ConfigFile {
     theme: String,
     themes: ThemeConfig,
@@ -124,14 +193,31 @@ struct ConfigFile {
     git: GitOptions,
     finder: FinderOptions,
     keymap: KeymapConfig,
-    #[serde(default)]
     grammar: BTreeMap<String, GrammarOverride>,
     /// `[languages.default]` applies to every language. `[languages.NAME]` applies to one.
-    #[serde(default)]
     languages: BTreeMap<String, toml::Table>,
 }
 
-#[derive(Deserialize)]
+impl Default for ConfigFile {
+    fn default() -> Self {
+        Self {
+            theme: "default".into(),
+            themes: ThemeConfig::default(),
+            editor: EditorSettings::default(),
+            view: ViewOptions::default(),
+            ui: UiOptions::default(),
+            autocomplete: AutocompleteOptions::default(),
+            git: GitOptions::default(),
+            finder: FinderOptions::default(),
+            keymap: KeymapConfig::default(),
+            grammar: BTreeMap::new(),
+            languages: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct ThemeConfig {
     includes: Vec<String>,
     #[serde(flatten)]
@@ -191,12 +277,11 @@ pub fn merge(base: &mut toml::Value, over: toml::Value) {
 
 impl Config {
     fn read(path: &Path) -> Result<ConfigFile, String> {
-        let user = match fs::read_to_string(path) {
-            Ok(contents) => toml::from_str(&contents).map_err(|error| error.to_string())?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => toml::Table::new(),
-            Err(error) => return Err(error.to_string()),
-        };
-        Self::merge_user(user)
+        match fs::read_to_string(path) {
+            Ok(contents) => toml::from_str(&contents).map_err(|error| error.to_string()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ConfigFile::default()),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -208,18 +293,7 @@ impl Config {
     }
 
     pub fn defaults() -> Result<Self, String> {
-        Self::compile(
-            Self::merge_user(toml::Table::new())?,
-            Path::new("config.toml"),
-        )
-    }
-
-    fn merge_user(user: toml::Table) -> Result<ConfigFile, String> {
-        let mut merged = toml::Value::Table(
-            toml::from_str(DEFAULT_CONFIG).map_err(|error| format!("Default config: {error}"))?,
-        );
-        merge(&mut merged, toml::Value::Table(user));
-        merged.try_into().map_err(|error| error.to_string())
+        Self::compile(ConfigFile::default(), Path::new("config.toml"))
     }
 
     fn compile(file: ConfigFile, path: &Path) -> Result<Self, String> {

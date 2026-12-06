@@ -25,6 +25,15 @@ pub(crate) struct FormatterConfig {
 }
 
 impl FormatterConfig {
+    pub(crate) fn from_preset(command: &str, args: &[&str]) -> Self {
+        Self {
+            command: Some(command.to_owned()),
+            enabled: None,
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            config_base: None,
+        }
+    }
+
     pub(crate) fn command(&self) -> Option<(&str, &[String])> {
         let name = self.command.as_deref()?;
         (self.enabled != Some(false)).then_some((name, self.args.as_slice()))

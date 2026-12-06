@@ -16,6 +16,19 @@ fn grammar_sources_accept_prebuilt_with_or_without_a_repository() {
 
         [rust]
         wasm = "https://example.com/rust.wasm"
+        scm = "builtin"
+
+        [c]
+        wasm = "https://example.com/c.wasm"
+        scm = "builtin:c"
+
+        [go]
+        wasm = "https://example.com/go.wasm"
+        scm = "lu"
+
+        [python]
+        wasm = "https://example.com/python.wasm"
+        scm = "helix:python"
         "#,
     )
     .unwrap();
@@ -26,12 +39,26 @@ fn grammar_sources_accept_prebuilt_with_or_without_a_repository() {
         example.scm.as_deref(),
         Some("https://example.com/highlights.scm")
     );
-    assert!(!languages.grammars["rust"].git.is_empty());
+    assert_eq!(languages.grammars["rust"].scm.as_deref(), Some("builtin"));
+    assert_eq!(languages.grammars["c"].scm.as_deref(), Some("builtin:c"));
+    assert_eq!(languages.grammars["go"].scm.as_deref(), Some("lu"));
+    assert_eq!(
+        languages.grammars["python"].scm.as_deref(),
+        Some("helix:python")
+    );
+    assert!(!languages.grammars["zig"].git.is_empty());
 
     for source in [
         "[example]\nscm = 'https://example.com/highlights.scm'",
+        "[example]\nwasm = 'http://example.com/parser.wasm'",
+        "[example]\nwasm = 'https://example.com/parser.wasm'\nscm = 'http://example.com/highlights.scm'",
+        "[example]\nwasm = 'https://example.com/parser.wasm'\nscm = 'builtin:../bad'",
+        "[example]\nwasm = 'https://example.com/parser.wasm'\nscm = 'builtin'\nscm_sha256 = '0000000000000000000000000000000000000000000000000000000000000000'",
         "[example]\nwasm = 'file:///tmp/parser.wasm'",
         "[example]\nwasm = 'https://example.com/parser.wasm'\ngit = 'repo'",
+        "[example]\ngit = 'https://example.com/repo.git'\nrev = 'deadbeef'\nwasm_sha256 = '0000000000000000000000000000000000000000000000000000000000000000'",
+        "[example]\nwasm = 'https://example.com/parser.wasm'\nscm_sha256 = '0000000000000000000000000000000000000000000000000000000000000000'",
+        "[example]\nwasm = 'https://example.com/parser.wasm'\nwasm_sha256 = 'not-hex'",
     ] {
         let grammars = toml::from_str(source).unwrap();
         assert!(Languages::compile(grammars, BTreeMap::new(), Path::new(".")).is_err());

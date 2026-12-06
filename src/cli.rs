@@ -81,6 +81,9 @@ pub struct Cli {
         group = "mode"
     )]
     tree_sitter_update: Option<String>,
+    /// Skip confirmation prompts when updating grammars.
+    #[arg(short = 'y', long)]
+    yes: bool,
 }
 
 impl Cli {
@@ -99,7 +102,7 @@ impl Cli {
             return Ok(());
         }
         if let Some(target) = self.tree_sitter_update {
-            return update_grammars(&target);
+            return update_grammars(&target, self.yes);
         }
         if let Some(name) = self.language {
             let text = language_defaults(&name)?;
@@ -457,9 +460,9 @@ fn themes_report() -> Result<String, Error> {
     ) + note)
 }
 
-fn update_grammars(target: &str) -> Result<(), Error> {
+fn update_grammars(target: &str, assume_yes: bool) -> Result<(), Error> {
     let config = load_config()?;
-    Ok(Store::new()?.update(&config.languages, target)?)
+    Ok(Store::new()?.update(&config.languages, target, assume_yes)?)
 }
 
 fn grammar_report() -> Result<String, Error> {
@@ -589,7 +592,7 @@ fn language_health(target: Option<&OsStr>) -> Result<String, Error> {
 /// file itself.
 fn language_defaults(name: &str) -> Result<String, Error> {
     if name == "default" {
-        return Ok(include_str!("../runtime/language-defaults.toml").into());
+        return Ok(crate::lang_static::DEFAULT_LANGUAGE_TOML.into());
     }
     let config = Config::defaults()?;
     let languages = &config.languages;

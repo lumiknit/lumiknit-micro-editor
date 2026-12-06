@@ -36,10 +36,11 @@ pub(super) fn prepare_query(
     name: &str,
     source: &GrammarSource,
     commit: &str,
+    git_program: Option<&Path>,
 ) -> Result<Option<PreparedQuery>, String> {
     let (root, git, commit, source_object, files) = if let Some(query) = &source.query {
         let checkout = work.join("query");
-        let (revision, object) = checkout_revision(&checkout, &query.git, &query.rev)?;
+        let (revision, object) = checkout_revision(&checkout, &query.git, &query.rev, git_program)?;
         (
             checkout,
             query.git.clone(),

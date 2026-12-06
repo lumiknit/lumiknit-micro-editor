@@ -78,35 +78,6 @@ pub struct ServerConfig {
     root_markers: Vec<String>,
 }
 
-#[derive(Deserialize)]
-struct Catalog {
-    languages: BTreeMap<String, Language>,
-    servers: BTreeMap<String, ServerProfile>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum CatalogServers {
-    /// A single server slot with a fallback list of candidate server names.
-    SingleSlot(Vec<String>),
-    /// Multiple simultaneous server slots, each either one server or a fallback chain.
-    MultiSlot(Vec<CatalogSlot>),
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum CatalogSlot {
-    Single(String),
-    Fallback(Vec<String>),
-}
-
-#[derive(Deserialize)]
-struct Language {
-    servers: CatalogServers,
-    roots: Vec<String>,
-    language_id: String,
-}
-
 pub fn catalog() -> Result<
     (
         BTreeMap<String, ServerConfig>,
@@ -114,19 +85,30 @@ pub fn catalog() -> Result<
     ),
     String,
 > {
-    let catalog: Catalog = serde_json::from_str(include_str!("../../runtime/lsp.json"))
-        .map_err(|error| format!("Default LSP catalog: {error}"))?;
-    let servers: BTreeMap<_, _> = catalog
-        .servers
-        .into_iter()
-        .map(|(name, mut server)| {
-            server.name = name.clone();
+    let servers: BTreeMap<_, _> = crate::lang_static::LSP_SERVERS
+        .iter()
+        .map(|entry| {
+            let options = match entry.options_json {
+                Some(raw) => serde_json::from_str(raw)
+                    .map_err(|error| format!("Default LSP catalog ({}): {error}", entry.name))?,
+                None => Value::Null,
+            };
+            let server = ServerProfile {
+                name: entry.name.to_owned(),
+                command: entry.command.iter().map(|s| (*s).to_owned()).collect(),
+                environment: entry
+                    .environment
+                    .iter()
+                    .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect(),
+                options,
+            };
             server
                 .command
                 .first()
                 .filter(|first| !first.is_empty())
-                .ok_or_else(|| format!("Default LSP catalog: {name} needs an executable"))?;
-            Ok((name, Rc::new(server)))
+                .ok_or_else(|| format!("Default LSP catalog: {} needs an executable", entry.name))?;
+            Ok((entry.name.to_owned(), Rc::new(server)))
         })
         .collect::<Result<_, String>>()?;
     let lookup = |language: &str, server: &str| {
@@ -134,50 +116,31 @@ pub fn catalog() -> Result<
             format!("Default LSP catalog: {language} references unknown server {server}")
         })
     };
-    let languages = catalog
-        .languages
-        .into_iter()
+    let languages = crate::lang_static::LANGUAGES
+        .iter()
+        .filter_map(|lang| lang.lsp.map(|lsp| (lang.name, lsp)))
         .map(|(name, language)| {
-            let slots: Vec<Vec<Rc<ServerProfile>>> = match language.servers {
-                CatalogServers::SingleSlot(candidates) => {
+            if language.slots.is_empty() {
+                return Err(format!(
+                    "Default LSP catalog: {name} needs at least one server"
+                ));
+            }
+            let slots: Vec<Vec<Rc<ServerProfile>>> = language
+                .slots
+                .iter()
+                .map(|candidates| {
                     if candidates.is_empty() {
                         return Err(format!(
-                            "Default LSP catalog: {name} needs at least one server"
+                            "Default LSP catalog: {name} has an empty server slot"
                         ));
                     }
-                    vec![
-                        candidates
-                            .iter()
-                            .map(|server| lookup(&name, server))
-                            .collect::<Result<_, _>>()?,
-                    ]
-                }
-                CatalogServers::MultiSlot(slot_defs) => {
-                    if slot_defs.is_empty() {
-                        return Err(format!(
-                            "Default LSP catalog: {name} needs at least one server"
-                        ));
-                    }
-                    slot_defs
-                        .into_iter()
-                        .map(|slot| match slot {
-                            CatalogSlot::Single(server) => Ok(vec![lookup(&name, &server)?]),
-                            CatalogSlot::Fallback(candidates) => {
-                                if candidates.is_empty() {
-                                    return Err(format!(
-                                        "Default LSP catalog: {name} has an empty server slot"
-                                    ));
-                                }
-                                candidates
-                                    .iter()
-                                    .map(|server| lookup(&name, server))
-                                    .collect()
-                            }
-                        })
-                        .collect::<Result<_, String>>()?
-                }
-            };
-            let mut roots = language.roots;
+                    candidates
+                        .iter()
+                        .map(|server| lookup(name, server))
+                        .collect()
+                })
+                .collect::<Result<_, _>>()?;
+            let mut roots: Vec<String> = language.roots.iter().map(|s| (*s).to_owned()).collect();
             if name == "rust" && !roots.iter().any(|marker| marker == "rust-project.json") {
                 roots.push("rust-project.json".into());
             }
@@ -186,11 +149,11 @@ pub fn catalog() -> Result<
             }
             let flat: Vec<Rc<ServerProfile>> = slots.iter().flatten().cloned().collect();
             Ok((
-                name,
+                name.to_owned(),
                 ServerConfig {
                     enabled: true,
                     configured: false,
-                    language_id: language.language_id,
+                    language_id: language.language_id.to_owned(),
                     servers: flat,
                     slots,
                     root_markers: roots,

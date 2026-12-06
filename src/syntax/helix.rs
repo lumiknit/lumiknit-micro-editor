@@ -1,39 +1,33 @@
 use super::{
-    config::Languages,
+    config::{BuiltinQuerySource, BuiltinScm, Languages},
+    helix_builtin,
     query::{InstalledQuery, PreparedQuery, QUERY},
-    source::checked,
 };
-use crate::app::files::git_at;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs, io,
     path::{Path, PathBuf},
-    sync::OnceLock,
 };
-use tempfile::TempDir;
 use tree_sitter::{Language, Query};
 
-/// Shared, read-only view of the Helix query checkout. It owns plain data, so it is `Sync` and
-/// parallel installs can share it. The checkout is fetched at most once.
+const BUILTIN_LU_SOURCE: &str = "builtin:lu";
+const BUILTIN_HELIX_SOURCE: &str = "builtin:helix";
+
+/// Shared, read-only view of the built-in (`lu` and `helix`) highlight queries.
 pub struct HelixQueries {
-    git: String,
     rev: String,
     /// Query names per grammar, copied out of `Languages`.
     names: BTreeMap<String, Vec<String>>,
-    checkout: OnceLock<Result<TempDir, String>>,
 }
 
 impl HelixQueries {
-    pub fn new(languages: &Languages) -> Self {
+    pub(super) fn new(languages: &Languages) -> Self {
         Self {
-            git: languages.helix.git.clone(),
             rev: languages.helix.rev.clone(),
             names: languages
                 .grammars
                 .keys()
                 .map(|name| (name.clone(), languages.helix_query_names(name).to_vec()))
                 .collect(),
-            checkout: OnceLock::new(),
         }
     }
 
@@ -47,69 +41,131 @@ impl HelixQueries {
         language: &Language,
         progress: &str,
     ) -> Result<Option<PreparedQuery>, String> {
-        let names = self.names.get(name).map_or(&[][..], Vec::as_slice);
-        if names.is_empty() {
-            return Ok(None);
-        }
-        let checkout = self
-            .checkout
-            .get_or_init(|| self.fetch(progress))
-            .as_ref()
-            .map_err(Clone::clone)?;
-        let root = checkout.path().join("runtime/queries");
-        for name in names {
-            if !root.join(name).join(QUERY).is_file() {
-                continue;
-            }
-            let mut collected = QuerySources::default();
-            match collected.read(&root, name).and_then(|()| {
-                Query::new(language, &collected.body).map_err(|error| error.to_string())
-            }) {
-                Ok(_) => {
-                    let metadata = InstalledQuery {
-                        git: self.git.clone(),
-                        commit: self.revision().to_owned(),
-                        source_object: None,
-                        files: collected.files,
-                    };
-                    eprintln!("{progress}: Using Helix highlights for {name}");
-                    return Ok(Some(PreparedQuery {
-                        metadata,
-                        body: collected.body,
-                    }));
+        self.prepare_builtin(
+            name,
+            BuiltinScm {
+                source: BuiltinQuerySource::Auto,
+                name: None,
+            },
+            language,
+            progress,
+        )
+    }
+
+    pub(super) fn prepare_builtin(
+        &self,
+        grammar_name: &str,
+        spec: BuiltinScm<'_>,
+        language: &Language,
+        progress: &str,
+    ) -> Result<Option<PreparedQuery>, String> {
+        let candidates: Vec<&str> = match spec.name {
+            Some(target) => vec![target],
+            None => self
+                .names
+                .get(grammar_name)
+                .map_or_else(Vec::new, |names| names.iter().map(String::as_str).collect()),
+        };
+        for name in candidates {
+            for &origin in candidate_origins(spec.source) {
+                if lookup_origin(origin, name).is_none() {
+                    continue;
                 }
-                Err(error) => {
-                    eprintln!("{progress}: Helix highlights for {name} are incompatible: {error}")
+                let mut collected = QuerySources::default();
+                match collected
+                    .read_with(name, &|entry| {
+                        resolve_for_source(spec.source, entry).ok_or_else(|| {
+                            format!(
+                                "Missing built-in query {}",
+                                PathBuf::from(entry).join(QUERY).display()
+                            )
+                        })
+                    })
+                    .and_then(|()| Query::new(language, &collected.body).map_err(|e| e.to_string()))
+                {
+                    Ok(_) => {
+                        let metadata = InstalledQuery {
+                            git: origin.source_label().to_owned(),
+                            commit: self.revision().to_owned(),
+                            source_object: None,
+                            files: collected.files,
+                        };
+                        eprintln!(
+                            "{progress}: Using built-in {} highlights for {name}",
+                            origin.display_name()
+                        );
+                        return Ok(Some(PreparedQuery {
+                            metadata,
+                            body: collected.body,
+                        }));
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "{progress}: Built-in {} highlights for {name} are incompatible: {error}",
+                            origin.display_name()
+                        );
+                    }
                 }
             }
         }
         Ok(None)
     }
+}
 
-    fn fetch(&self, progress: &str) -> Result<TempDir, String> {
-        eprintln!(
-            "{progress}: Fetching Helix highlight queries from {} @ {}",
-            self.git, self.rev
-        );
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let path = temp.path();
-        let git = || git_at(path);
-        checked(git().args(["init", "--quiet"]))?;
-        checked(git().args(["remote", "add", "origin", &self.git]))?;
-        checked(git().args(["config", "remote.origin.promisor", "true"]))?;
-        checked(git().args(["config", "remote.origin.partialclonefilter", "blob:none"]))?;
-        checked(git().args(["sparse-checkout", "set", "--cone", "runtime/queries"]))?;
-        checked(git().args([
-            "fetch",
-            "--quiet",
-            "--depth=1",
-            "--filter=blob:none",
-            "origin",
-            &self.rev,
-        ]))?;
-        checked(git().args(["checkout", "--quiet", "--detach", "FETCH_HEAD"]))?;
-        Ok(temp)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueryOrigin {
+    Lu,
+    Helix,
+}
+
+impl QueryOrigin {
+    fn dir_name(self) -> &'static str {
+        match self {
+            Self::Lu => "lu",
+            Self::Helix => "helix",
+        }
     }
+
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::Lu => "lu",
+            Self::Helix => "Helix",
+        }
+    }
+
+    fn source_label(self) -> &'static str {
+        match self {
+            Self::Lu => BUILTIN_LU_SOURCE,
+            Self::Helix => BUILTIN_HELIX_SOURCE,
+        }
+    }
+}
+
+fn candidate_origins(source: BuiltinQuerySource) -> &'static [QueryOrigin] {
+    match source {
+        BuiltinQuerySource::Auto => &[QueryOrigin::Lu, QueryOrigin::Helix],
+        BuiltinQuerySource::Lu => &[QueryOrigin::Lu],
+        BuiltinQuerySource::Helix => &[QueryOrigin::Helix],
+    }
+}
+
+fn lookup_origin(origin: QueryOrigin, name: &str) -> Option<&'static str> {
+    match origin {
+        QueryOrigin::Lu => helix_builtin::get_lu(name),
+        QueryOrigin::Helix => helix_builtin::get(name),
+    }
+}
+
+fn resolve_for_source(
+    source: BuiltinQuerySource,
+    name: &str,
+) -> Option<(QueryOrigin, &'static str)> {
+    for &origin in candidate_origins(source) {
+        if let Some(body) = lookup_origin(origin, name) {
+            return Some((origin, body));
+        }
+    }
+    None
 }
 
 #[derive(Default)]
@@ -121,27 +177,26 @@ struct QuerySources {
 }
 
 impl QuerySources {
-    fn read(&mut self, root: &Path, name: &str) -> Result<(), String> {
+    fn read_with(
+        &mut self,
+        name: &str,
+        lookup: &impl Fn(&str) -> Result<(QueryOrigin, &'static str), String>,
+    ) -> Result<(), String> {
         if name.is_empty()
             || matches!(name, "." | "..")
             || !name
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"_-.+".contains(&byte))
         {
-            return Err(format!("Invalid Helix query name: {name}"));
+            return Err(format!("Invalid built-in query name: {name}"));
         }
         if self.included.contains(name) {
             return Ok(());
         }
         if !self.visiting.insert(name.to_owned()) {
-            return Err(format!("Cyclic Helix query inheritance at {name}"));
+            return Err(format!("Cyclic built-in query inheritance at {name}"));
         }
-        let file = PathBuf::from(name).join(QUERY);
-        let path = root.join(&file);
-        let text = fs::read_to_string(&path).map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound => format!("Missing Helix query {}", file.display()),
-            _ => format!("{}: {error}", file.display()),
-        })?;
+        let (origin, text) = lookup(name)?;
         let parents = text
             .lines()
             .filter_map(|line| {
@@ -154,11 +209,16 @@ impl QuerySources {
             .map(str::trim)
             .filter(|name| !name.is_empty());
         for parent in parents {
-            self.read(root, parent)?;
+            self.read_with(parent, lookup)?;
         }
-        self.body.push_str(&text);
+        self.body.push_str(text);
         self.body.push('\n');
-        self.files.push(Path::new("runtime/queries").join(file));
+        self.files.push(
+            Path::new("runtime/queries")
+                .join(origin.dir_name())
+                .join(name)
+                .join(QUERY),
+        );
         self.visiting.remove(name);
         self.included.insert(name.to_owned());
         Ok(())

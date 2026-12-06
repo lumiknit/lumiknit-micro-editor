@@ -1,4 +1,4 @@
-use crate::app::files::git_at;
+use super::tools::git_with;
 use std::{
     fs,
     io::{self, IsTerminal},
@@ -15,10 +15,11 @@ pub(super) fn checkout_revision(
     path: &Path,
     git: &str,
     rev: &str,
+    git_program: Option<&Path>,
 ) -> Result<(String, Option<String>), String> {
     fs::create_dir(path).map_err(|error| error.to_string())?;
-    checked(git_at(path).args(["init", "--quiet"]))?;
-    let mut fetch = git_at(path);
+    checked(git_with(git_program, path).args(["init", "--quiet"]))?;
+    let mut fetch = git_with(git_program, path);
     fetch.arg("fetch");
     let visible = visible_source(git);
     if io::stderr().is_terminal() && visible == git {
@@ -34,8 +35,8 @@ pub(super) fn checkout_revision(
         checked(fetch.args(["--quiet", "--depth=1", "--", git, rev]))
             .map_err(|error| error.replace(git, &visible))?;
     }
-    checked(git_at(path).args(["checkout", "--quiet", "--detach", "FETCH_HEAD"]))?;
-    let revisions = checked(git_at(path).args(["rev-parse", "HEAD", "FETCH_HEAD"]))?;
+    checked(git_with(git_program, path).args(["checkout", "--quiet", "--detach", "FETCH_HEAD"]))?;
+    let revisions = checked(git_with(git_program, path).args(["rev-parse", "HEAD", "FETCH_HEAD"]))?;
     let mut revisions = revisions.lines();
     let commit = revisions
         .next()
