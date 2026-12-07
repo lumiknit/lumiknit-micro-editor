@@ -55,7 +55,7 @@ impl App {
         };
         let files = self.grep_files(finder.root.as_deref(), &finder.targets);
         finder.searched.set(files.len());
-        self.grep.search(pattern, files);
+        self.grep.search(pattern, files, self.config.settings.grep);
     }
 
     /// Label for the input row of a grep: the match count over the `total` files searched,

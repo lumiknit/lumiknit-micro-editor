@@ -16,7 +16,7 @@ fn finish(grep: &mut Grep) {
 
 fn search(pattern: &str, files: Vec<PathBuf>) -> Grep {
     let mut grep = Grep::default();
-    grep.search(pattern, files);
+    grep.search(pattern, files, GrepOptions::default());
     finish(&mut grep);
     grep
 }
@@ -58,7 +58,7 @@ fn smart_case_ignores_case_only_without_uppercase() {
 #[test]
 fn invalid_regex_is_reported_not_searched() {
     let mut grep = Grep::default();
-    grep.search("(", Vec::new());
+    grep.search("(", Vec::new(), GrepOptions::default());
     assert!(grep.error.is_some());
     assert!(!grep.is_searching());
     assert!(grep.matches.is_empty());
@@ -70,8 +70,8 @@ fn latest_query_wins_and_old_results_never_show() {
     let file = dir.path().join("words.txt");
     fs::write(&file, "alpha\nbeta\nalpha beta\n").unwrap();
     let mut grep = Grep::default();
-    grep.search("alpha", vec![file.clone()]);
-    grep.search("beta", vec![file]);
+    grep.search("alpha", vec![file.clone()], GrepOptions::default());
+    grep.search("beta", vec![file], GrepOptions::default());
     finish(&mut grep);
     assert_eq!(grep.matches.len(), 2);
     assert!(grep.matches.iter().all(|m| m.text.contains("beta")));
@@ -83,7 +83,7 @@ fn cancel_drops_the_search() {
     let file = dir.path().join("cancel.txt");
     fs::write(&file, "match\n").unwrap();
     let mut grep = Grep::default();
-    grep.search("match", vec![file]);
+    grep.search("match", vec![file], GrepOptions::default());
     grep.cancel();
     thread::sleep(Duration::from_millis(150));
     grep.poll();
@@ -95,8 +95,14 @@ fn cancel_drops_the_search() {
 fn results_stop_at_the_cap() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("many.txt");
-    fs::write(&file, "x\n".repeat(MAX_MATCHES + 50)).unwrap();
-    let grep = search("x", vec![file]);
+    fs::write(&file, "x\n".repeat(60)).unwrap();
+    let options = GrepOptions {
+        max_matches: 10,
+        ..GrepOptions::default()
+    };
+    let mut grep = Grep::default();
+    grep.search("x", vec![file], options);
+    finish(&mut grep);
     assert_eq!(grep.status, Status::Capped);
-    assert_eq!(grep.matches.len(), MAX_MATCHES);
+    assert_eq!(grep.matches.len(), 10);
 }

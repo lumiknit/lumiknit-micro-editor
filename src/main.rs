@@ -17,6 +17,7 @@ mod paths;
 mod popup;
 mod search;
 mod syntax;
+mod terminal_progress;
 mod text;
 mod textobject;
 mod textutil;
@@ -97,6 +98,7 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         let _ = self.update_mouse(&mut io::stdout(), false);
+        let _ = terminal_progress::write(&mut io::stdout(), false);
         if self.keyboard_enhanced {
             let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
         }
@@ -137,8 +139,13 @@ fn run(mut app: App) -> Result<(), cli::Error> {
     let mut renderer = ui::Renderer::default();
     let mut needs_draw = true;
     let mut shown_title = String::new();
+    let mut progress = terminal_progress::Progress::default();
     while !app.quit {
         poll_background(&mut app);
+        let (change, progress_due) = progress.poll(app.background_busy(), Instant::now());
+        if let Some(shown) = change {
+            terminal_progress::write(&mut output, shown)?;
+        }
         terminal.update_mouse(&mut output, app.mouse_enabled(mouse_supported))?;
         if needs_draw {
             renderer.draw(&mut output, &mut app)?;
@@ -151,7 +158,7 @@ fn run(mut app: App) -> Result<(), cli::Error> {
             }
             needs_draw = false;
         }
-        if wait_for_input(&mut app, &renderer)? {
+        if wait_for_input(&mut app, &renderer, progress_due)? {
             // Background work or a timer changed what is shown.
             needs_draw = true;
             continue;
@@ -179,13 +186,18 @@ fn poll_background(app: &mut App) -> bool {
 
 /// Waits until input is ready, or until background work or a timer needs a redraw. Returns
 /// `true` in the second case. Returns `false` when input is ready or nothing is pending.
-fn wait_for_input(app: &mut App, renderer: &ui::Renderer) -> io::Result<bool> {
+fn wait_for_input(
+    app: &mut App,
+    renderer: &ui::Renderer,
+    progress_due: Option<Instant>,
+) -> io::Result<bool> {
     loop {
         let expiry = renderer
             .scroll_expiry()
             .into_iter()
             .chain(app.notice_deadline())
             .chain(app.drag_autoscroll_due())
+            .chain(progress_due)
             .min()
             .map(|time| time.saturating_duration_since(Instant::now()));
         // Git, shell and grep results, and LSP responses that are awaited, are polled
@@ -217,7 +229,8 @@ fn wait_for_input(app: &mut App, renderer: &ui::Renderer) -> io::Result<bool> {
             .scroll_expiry()
             .is_some_and(|time| time <= Instant::now());
         let dragged = app.drag_autoscroll_tick(Instant::now());
-        if polled || expired || spinning || scroll_due || dragged {
+        let progress_changed = progress_due.is_some_and(|due| due <= Instant::now());
+        if polled || expired || spinning || scroll_due || dragged || progress_changed {
             return Ok(true);
         }
     }

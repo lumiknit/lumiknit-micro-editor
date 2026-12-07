@@ -300,6 +300,16 @@ impl App {
         self.pane_buffer(self.panes.active)
     }
 
+    /// Whether any background work is running: the language server, a git or shell job, a
+    /// goto-palette search, or a save.
+    pub fn background_busy(&self) -> bool {
+        self.lsp_busy()
+            || self.git_active()
+            || self.shell_active()
+            || self.grep_active()
+            || self.pending_save.is_some()
+    }
+
     /// The terminal window or tab title for the active buffer, such as `lu - main.rs`.
     pub fn window_title(&self) -> String {
         format!("lu - {}", self.buffer().short_title())

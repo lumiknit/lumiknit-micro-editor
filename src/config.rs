@@ -14,6 +14,32 @@ pub struct Settings {
     pub autocomplete: AutocompleteOptions,
     pub git: GitOptions,
     pub finder: FinderOptions,
+    pub grep: GrepOptions,
+}
+
+/// Limits of the goto palette's grep.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GrepOptions {
+    /// Matches kept per search. A search stops there, and the list says it has more.
+    pub max_matches: usize,
+    /// Files larger than this are skipped.
+    pub max_file_bytes: u64,
+    /// Matching lines are cut to this many characters for display.
+    pub max_text_chars: usize,
+    /// Milliseconds a query waits, so typing does not start one search per key.
+    pub debounce_ms: u64,
+}
+
+impl Default for GrepOptions {
+    fn default() -> Self {
+        Self {
+            max_matches: 65_536,
+            max_file_bytes: 4 * 1024 * 1024,
+            max_text_chars: 300,
+            debounce_ms: 100,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -192,6 +218,7 @@ struct ConfigFile {
     autocomplete: AutocompleteOptions,
     git: GitOptions,
     finder: FinderOptions,
+    grep: GrepOptions,
     keymap: KeymapConfig,
     grammar: BTreeMap<String, GrammarOverride>,
     /// `[languages.default]` applies to every language. `[languages.NAME]` applies to one.
@@ -209,6 +236,7 @@ impl Default for ConfigFile {
             autocomplete: AutocompleteOptions::default(),
             git: GitOptions::default(),
             finder: FinderOptions::default(),
+            grep: GrepOptions::default(),
             keymap: KeymapConfig::default(),
             grammar: BTreeMap::new(),
             languages: BTreeMap::new(),
@@ -311,6 +339,7 @@ impl Config {
                 autocomplete: file.autocomplete,
                 git: file.git,
                 finder: file.finder,
+                grep: file.grep,
             },
             keymap,
             languages: Languages::compile(file.grammar, file.languages, base)?,

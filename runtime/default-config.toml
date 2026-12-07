@@ -81,6 +81,12 @@ border = true
 [finder]
 preview_wrap = false # Wrap long preview lines. false: cut them at the preview pane's edge.
 
+[grep]
+max_matches = 65536 # Matches kept per search. A search stops there, and the list says it has more.
+max_file_bytes = 4194304 # Larger files are skipped.
+max_text_chars = 300 # Matching lines are cut to this many characters for display.
+debounce_ms = 100 # Milliseconds a query waits before the search starts.
+
 [git]
 enabled = true
 gutter_base = "head" # head | index (staged content)

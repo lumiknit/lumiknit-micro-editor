@@ -3,6 +3,7 @@
 //! counter, and results stream back through a channel that the main loop polls.
 
 use super::worker::{LazyWorker, recv_batch};
+use crate::config::GrepOptions;
 use regex::{Regex, RegexBuilder};
 use std::{
     fs,
@@ -16,16 +17,8 @@ use std::{
     time::Duration,
 };
 
-/// Matches kept per query. More matches stop the search, and the list says so.
-pub const MAX_MATCHES: usize = 1000;
-/// Larger files are skipped, so one huge file cannot stall the search.
-const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// A NUL byte in this prefix marks a file as binary, and it is skipped.
 const SNIFF_BYTES: usize = 8 * 1024;
-/// Longer lines are cut to this many characters for display.
-const MAX_TEXT_CHARS: usize = 300;
-/// A query waits this long, so typing does not start one search per key.
-const DEBOUNCE: Duration = Duration::from_millis(50);
 /// Lines between two checks of whether the query was replaced, so a cancelled search
 /// stops inside a long file.
 const CANCEL_CHECK_LINES: usize = 256;
@@ -46,7 +39,7 @@ pub enum Status {
     Idle,
     Searching,
     Done,
-    /// Stopped at `MAX_MATCHES`. More matches exist.
+    /// Stopped at the match limit. More matches exist.
     Capped,
 }
 
@@ -54,6 +47,7 @@ struct Job {
     id: u64,
     regex: Regex,
     files: Vec<PathBuf>,
+    options: GrepOptions,
 }
 
 enum Event {
@@ -68,6 +62,8 @@ pub struct Grep {
     /// Starts the search thread on the first search.
     worker: LazyWorker<Job, Event>,
     pub matches: Vec<Match>,
+    /// The match limit of the newest search.
+    max_matches: usize,
     pub status: Status,
     /// Set when the pattern does not compile.
     pub error: Option<String>,
@@ -84,6 +80,7 @@ impl Default for Grep {
                 run_worker(jobs, events, worker_latest)
             }),
             matches: Vec::new(),
+            max_matches: GrepOptions::default().max_matches,
             status: Status::Idle,
             error: None,
         }
@@ -94,7 +91,7 @@ impl Grep {
     /// Starts a search of `files` for `pattern`, replacing any search in progress. An
     /// empty pattern only clears. Smart case: the match ignores case unless the
     /// pattern has an uppercase letter.
-    pub fn search(&mut self, pattern: &str, files: Vec<PathBuf>) {
+    pub fn search(&mut self, pattern: &str, files: Vec<PathBuf>, options: GrepOptions) {
         self.cancel();
         if pattern.is_empty() {
             return;
@@ -111,8 +108,18 @@ impl Grep {
             }
         };
         let id = self.latest.load(Ordering::SeqCst);
+        self.max_matches = options.max_matches;
         self.status = Status::Searching;
-        if self.worker.submit(Job { id, regex, files }).is_err() {
+        if self
+            .worker
+            .submit(Job {
+                id,
+                regex,
+                files,
+                options,
+            })
+            .is_err()
+        {
             self.status = Status::Idle;
             self.error = Some("Search worker is unavailable".into());
         }
@@ -137,7 +144,7 @@ impl Grep {
         while let Ok(event) = self.worker.results.try_recv() {
             match event {
                 Event::Match { job, found } if job == self.next => {
-                    if self.matches.len() < MAX_MATCHES {
+                    if self.matches.len() < self.max_matches {
                         self.matches.push(found);
                     }
                     changed = true;
@@ -159,7 +166,7 @@ fn run_worker(jobs: mpsc::Receiver<Job>, events: mpsc::Sender<Event>, latest: Ar
         let Some(job) = batch.pop() else {
             continue;
         };
-        thread::sleep(DEBOUNCE);
+        thread::sleep(Duration::from_millis(job.options.debounce_ms));
         if latest.load(Ordering::SeqCst) != job.id {
             continue;
         }
@@ -176,8 +183,9 @@ fn run_job(job: &Job, latest: &AtomicU64, events: &mpsc::Sender<Event>) {
             return;
         }
         // One extra match is asked for, so a full list can tell it has more.
-        for hit in search_file(path, &job.regex, MAX_MATCHES + 1 - found, cancelled) {
-            if found == MAX_MATCHES {
+        let limit = job.options.max_matches;
+        for hit in search_file(path, &job.regex, limit + 1 - found, job.options, cancelled) {
+            if found == limit {
                 capped = true;
                 break 'files;
             }
@@ -203,12 +211,13 @@ fn search_file(
     path: &Path,
     regex: &Regex,
     limit: usize,
+    options: GrepOptions,
     cancelled: impl Fn() -> bool,
 ) -> Vec<Match> {
     let Ok(metadata) = fs::metadata(path) else {
         return Vec::new();
     };
-    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+    if !metadata.is_file() || metadata.len() > options.max_file_bytes {
         return Vec::new();
     }
     let Ok(bytes) = fs::read(path) else {
@@ -232,7 +241,11 @@ fn search_file(
             path: path.to_path_buf(),
             line: index + 1,
             column: line[..hit.start()].chars().count() + 1,
-            text: line.trim_start().chars().take(MAX_TEXT_CHARS).collect(),
+            text: line
+                .trim_start()
+                .chars()
+                .take(options.max_text_chars)
+                .collect(),
         });
         if matches.len() >= limit {
             break;
