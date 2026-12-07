@@ -130,6 +130,32 @@ impl Buffer {
         true
     }
 
+    /// Selects every occurrence of the last selection's text, or of the word under the cursor
+    /// when nothing is selected. Returns false when there is nothing to select.
+    pub fn select_all_occurrences(&mut self) -> bool {
+        let Some(&last) = self.selections.last() else {
+            return false;
+        };
+        let range = if last.range().is_empty() {
+            word_range(&self.text, last.head)
+        } else {
+            last.range()
+        };
+        if range.is_empty() {
+            return false;
+        }
+        let text = &self.text;
+        let needle = text.slice(range.clone());
+        let selections: Vec<Selection> = occurrence_starts(text, needle, 0, text.len_chars())
+            .map(|start| Selection {
+                anchor: start,
+                head: start + range.len(),
+            })
+            .collect();
+        self.set_selections(selections);
+        true
+    }
+
     pub fn cut_selection(&mut self, undo_limit: usize) -> Option<ChangeSet> {
         let selected = self.has_selection();
         self.edit(Edit::Command, undo_limit, |buffer, selection| {

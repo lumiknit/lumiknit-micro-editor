@@ -76,6 +76,47 @@ impl Buffer {
         self.apply_plans(Edit::Command, undo_limit, edits, selections)
     }
 
+    /// Copies the lines that each selection touches, placing the copy below the block, or
+    /// above it with `above`. The selections stay on the original text, as one undo step.
+    pub fn copy_lines(&mut self, above: bool, undo_limit: usize) -> Option<ChangeSet> {
+        let text = &self.text;
+        let len_lines = text.len_lines();
+        let mut edits: Vec<(Option<usize>, PlannedEdit)> = Vec::new();
+        for selection in self.selections.iter().copied() {
+            let range = selection.range();
+            let first = text.char_to_line(range.start);
+            let mut last = text.char_to_line(range.end - usize::from(!range.is_empty()));
+            if last > first && range.end == text.line_to_char(last) {
+                last -= 1;
+            }
+            let start = text.line_to_char(first);
+            let end = text.line_to_char((last + 1).min(len_lines));
+            let block = text.slice(start..end).to_string();
+            let ends_with_newline = block.ends_with('\n');
+            let edit = if above {
+                let block = if ends_with_newline {
+                    block
+                } else {
+                    format!("{block}\n")
+                };
+                PlannedEdit::insert(start..start, &block)
+            } else {
+                let block = if ends_with_newline {
+                    block
+                } else {
+                    format!("\n{block}")
+                };
+                PlannedEdit::insert(end..end, &block)
+            };
+            edits.push((None, edit));
+        }
+        if edits.is_empty() {
+            return None;
+        }
+        let selections = self.selections.clone();
+        self.apply_plans(Edit::Command, undo_limit, edits, selections)
+    }
+
     /// The edit that joins `line` with the line below it. Trailing blanks of `line` and
     /// leading blanks of the next line go. A single space is put between them, unless one
     /// side is empty.

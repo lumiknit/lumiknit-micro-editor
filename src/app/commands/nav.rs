@@ -11,14 +11,6 @@ use std::{
     process::Stdio,
 };
 
-/// Rows of the active pane that `nav:window_*` can put the cursor on.
-#[derive(Clone, Copy)]
-pub(super) enum WindowRow {
-    Top,
-    Center,
-    Bottom,
-}
-
 /// The run of path or URL characters around `offset`, on its line. A trailing `.` or `:`
 /// is left out, so `see main.rs:3.` gives `main.rs:3`.
 fn token_at(text: &Rope, offset: usize) -> String {
@@ -145,20 +137,44 @@ impl App {
         Ok(())
     }
 
-    /// Moves the cursor to the top, middle, or bottom visible line of the active pane. The
-    /// cursor goes to the start of that line.
-    pub(super) fn goto_window_row(&mut self, row: WindowRow) -> Result<(), String> {
-        let view = self.active_view();
-        let top = view.top_line();
-        let height = view.text_height.max(1);
-        let offset = match row {
-            WindowRow::Top => 0,
-            WindowRow::Center => (height - 1) / 2,
-            WindowRow::Bottom => height - 1,
-        };
-        let last = self.buffer().text().len_lines() - 1;
-        self.buffer_mut().move_to_line((top + offset).min(last) + 1);
-        self.focus_cursor();
+    /// Moves the cursor to the next or previous change, wrapping at the ends. A change is
+    /// what the gutter marks: the git diff, or else the diff against the saved text of a
+    /// modified buffer.
+    pub(super) fn goto_change(&mut self, forward: bool) -> Result<(), String> {
+        let document = &self.documents[self.active_document()];
+        let diff = document
+            .git
+            .diff()
+            .or_else(|| {
+                document
+                    .buffer
+                    .dirty()
+                    .then(|| document.git.saved_diff())
+                    .flatten()
+            })
+            .ok_or("No changes in this buffer")?;
+        let starts: Vec<usize> = diff.change_starts().collect();
+        if starts.is_empty() {
+            return Err("No changes in this buffer".into());
+        }
+        let current = self
+            .buffer()
+            .text()
+            .char_to_line(self.buffer().selections()[0].head);
+        let target = if forward {
+            starts.iter().copied().find(|&line| line > current)
+        } else {
+            starts.iter().copied().rev().find(|&line| line < current)
+        }
+        .unwrap_or(if forward {
+            starts[0]
+        } else {
+            starts[starts.len() - 1]
+        });
+        let offset = self.buffer().text().line_to_char(target);
+        let previous = self.location();
+        self.set_cursor(offset);
+        self.record_jump(previous);
         Ok(())
     }
 

@@ -1,7 +1,7 @@
 //! Every built-in command: its [`Cmd`] variant and its [`Def`]. The variant order is the
 //! palette order, and each variant's discriminant is its index in `DEFS`.
 
-use super::{Def, PLAIN, edit, file, lsp, nav};
+use super::{Def, PLAIN, edit, file, lsp};
 use crate::{
     app::{
         App, Body, Confirm, Doc, Item, List, Popup, Prompt, PromptKind, ShellOptions,
@@ -619,6 +619,18 @@ commands! {
         run: |app| edit::edit_limited(app, |buffer, limit| buffer.move_lines(true, limit)),
         ..PLAIN
     },
+    EditCopyLinesUp => Def {
+        id: "edit:copy_lines_up",
+        label: Some("Copy Lines Up"),
+        run: |app| edit::edit_limited(app, |buffer, limit| buffer.copy_lines(true, limit)),
+        ..PLAIN
+    },
+    EditCopyLinesDown => Def {
+        id: "edit:copy_lines_down",
+        label: Some("Copy Lines Down"),
+        run: |app| edit::edit_limited(app, |buffer, limit| buffer.copy_lines(false, limit)),
+        ..PLAIN
+    },
     EditJoinBelow => Def {
         id: "edit:join_below",
         run: |app| edit::edit_limited(app, |buffer, limit| buffer.join_lines(false, limit)),
@@ -627,6 +639,18 @@ commands! {
     EditJoinAbove => Def {
         id: "edit:join_above",
         run: |app| edit::edit_limited(app, |buffer, limit| buffer.join_lines(true, limit)),
+        ..PLAIN
+    },
+    EditSelectAllOccurrences => Def {
+        id: "edit:select_all_occurrences",
+        label: Some("Select All Occurrences"),
+        run: |app| {
+            if !app.buffer_mut().select_all_occurrences() {
+                return Err("No word or selection to select".into());
+            }
+            app.focus_cursor();
+            Ok(())
+        },
         ..PLAIN
     },
     EditSelectNextOccurrence => Def {
@@ -671,22 +695,16 @@ commands! {
         },
         ..PLAIN
     },
-    NavWindowTop => Def {
-        id: "nav:window_top",
-        label: Some("Cursor to Window Top"),
-        run: |app| app.goto_window_row(nav::WindowRow::Top),
+    NavNextChange => Def {
+        id: "nav:next_change",
+        label: Some("Go to Next Change"),
+        run: |app| app.goto_change(true),
         ..PLAIN
     },
-    NavWindowCenter => Def {
-        id: "nav:window_center",
-        label: Some("Cursor to Window Center"),
-        run: |app| app.goto_window_row(nav::WindowRow::Center),
-        ..PLAIN
-    },
-    NavWindowBottom => Def {
-        id: "nav:window_bottom",
-        label: Some("Cursor to Window Bottom"),
-        run: |app| app.goto_window_row(nav::WindowRow::Bottom),
+    NavPrevChange => Def {
+        id: "nav:prev_change",
+        label: Some("Go to Previous Change"),
+        run: |app| app.goto_change(false),
         ..PLAIN
     },
     NavOpenUnderCursor => Def {

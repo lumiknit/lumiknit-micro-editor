@@ -29,7 +29,11 @@ in the status line, and it is saved in that encoding.
 | `Ctrl+F` | Search. `Enter` and `Down` go forward, `Shift+Enter` and `Up` go back. `Ctrl+D` marks the current match and moves on. `Alt+Enter` selects every match. `Esc` selects the marked matches, or the current match when none is marked. |
 | `Ctrl+Space` | Show completions. |
 | `Ctrl+D` | Select the word under the cursor, then add each next occurrence. |
+| `Ctrl+Shift+D` | Select every occurrence of the selection, or of the word under the cursor when nothing is selected. |
 | `Alt+Up` / `Alt+Down` | Move the cursor line, or every selected line, up or down. Undo takes one step. |
+| `Alt+Shift+Up` / `Alt+Shift+Down` | Copy the cursor line, or every selected line, above or below. The selection stays on the original text. |
+| `F2` | `lsp:rename` | Rename the symbol under the cursor. |
+| `F12` / `Shift+F12` | `lsp:goto_definition` / `lsp:references` | Go to the definition, or list the references. |
 | `Ctrl+]` | Jump to the matching bracket. Also `Ctrl+K M`. |
 | `Ctrl+/` | Toggle comments on the cursor lines or the selected lines (see Comments below). Legacy terminals send `Ctrl+/` as `Ctrl+_` or `Ctrl+7`, and those work too. |
 | `Ctrl+\` / `Ctrl+\|` | Pipe the selection through a shell command. Legacy terminals send both as the same key. |
@@ -115,9 +119,8 @@ work without the space when they do not start with `/`.
 | `Ctrl+G Y` | `lsp:goto_type_definition` | Go to the type definition. |
 | `Ctrl+G I` | `lsp:goto_implementation` | Go to the implementation. |
 | `Ctrl+G R` | `lsp:references` | List the references. Pick one to jump to it. |
-| `Ctrl+G T` | `nav:window_top` | Move the cursor to the top row of the window. |
-| `Ctrl+G C` | `nav:window_center` | Move the cursor to the center row of the window. |
-| `Ctrl+G B` | `nav:window_bottom` | Move the cursor to the bottom row of the window. |
+| `Ctrl+G C` | `nav:next_change` | Go to the next changed line. Wraps around at the end. |
+| `Ctrl+G Shift+C` | `nav:prev_change` | Go to the previous changed line. Wraps around at the start. |
 | `Ctrl+G A` | `buffer:alternate` | Switch to the buffer shown before this one. |
 | `Ctrl+G M` | `buffer:last_modified` | Switch to the buffer that was edited last, other than this one. |
 | `Ctrl+G N` / `Ctrl+G P` | `buffer:next` / `buffer:previous` | Next or previous buffer. |
@@ -421,7 +424,6 @@ means shift, so `alt+X` is the same. Movement keys with shift extend the selecti
 | `Alt+Backspace` / `Ctrl+Alt+H` | Delete word backward. |
 | `Alt+M` / `Alt+Shift+M` | Join with the line below / above. |
 | `Ctrl+Alt+J` | Join with the line below. A selection joins its lines. |
-| `Alt+B` | Select the word under the cursor, then each next occurrence. |
 | `Alt+Shift+B` | Add a cursor on the line below. |
 | `Alt+E` / `Alt+P` | Go to file or buffer. |
 | `Alt+Shift+E` | File explorer. |

@@ -103,11 +103,6 @@ pub struct View {
 }
 
 impl View {
-    /// The first logical line on screen.
-    pub fn top_line(&self) -> usize {
-        self.top.line
-    }
-
     pub fn focus_cursor(&mut self) {
         self.detached = false;
     }

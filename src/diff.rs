@@ -112,6 +112,16 @@ impl LineDiff {
         self.lines = after.len_lines();
     }
 
+    /// The first line of each change, in order. A deletion counts as the line after it, the
+    /// same line its gutter mark is drawn on.
+    pub fn change_starts(&self) -> impl Iterator<Item = usize> + '_ {
+        let last = self.lines.saturating_sub(1);
+        self.hunks
+            .iter()
+            .filter(|hunk| hunk.tag != DiffTag::Equal)
+            .map(move |hunk| hunk.new.start.min(last))
+    }
+
     pub fn change_at(&self, line: usize) -> Option<LineChange> {
         let mut next = self.hunks.partition_point(|hunk| {
             let range = &hunk.new;
