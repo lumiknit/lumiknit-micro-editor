@@ -5,7 +5,7 @@ mod status;
 
 use crate::popup::render::{Overlay, search_overlay};
 use crate::{
-    app::{App, Hit, HitTarget},
+    app::{App, Edge, Hit, HitTarget},
     layout::{Viewport, VisibleRow},
     pane::Split,
     search::Search,
@@ -151,6 +151,54 @@ impl ScreenLayout {
     }
 }
 
+/// A row of an aligned compare pane where this side has no line: the text columns hold a
+/// dimmed `-`, and the gutter stays blank.
+fn filler_row(span: Range<usize>, width: usize) -> Row {
+    let mut row = Row::default();
+    row.spaces(span.start, Style::Plain);
+    row.push(&"-".repeat(span.len()), span.len(), Style::Dim);
+    row.spaces(width.saturating_sub(span.end), Style::Plain);
+    row
+}
+
+/// Which way a drag at `(x, y)` scrolls, relative to the pane. `span` is the text columns and
+/// `rows` the editor rows. The first and last of each count as the edge, and so does anything
+/// past them.
+fn edge_at(span: Range<i32>, rows: i32, x: i32, y: i32) -> Edge {
+    Edge {
+        dx: if x <= span.start {
+            -1
+        } else if x + 1 >= span.end {
+            1
+        } else {
+            0
+        },
+        dy: if y <= 0 {
+            -1
+        } else if y + 1 >= rows {
+            1
+        } else {
+            0
+        },
+    }
+}
+
+/// The row of a pane with no line at `index`: the aligned filler, or else the past-end or
+/// blank row.
+fn gap_row<'a>(
+    filled: &[bool],
+    index: usize,
+    filler: &'a Row,
+    past_end: Option<&'a Row>,
+    blank: &'a Row,
+) -> &'a Row {
+    if filled.get(index) == Some(&true) {
+        filler
+    } else {
+        past_end.unwrap_or(blank)
+    }
+}
+
 /// The row shown below the last line of the buffer: a `~` in the leftmost gutter column, or
 /// in the first text column when the gutter has no columns. The rest of the row is blank.
 fn past_end_row(geometry: Geometry, width: usize, theme: &Theme) -> Row {
@@ -178,6 +226,10 @@ struct PaneFrame {
     /// The rows below the end of the buffer. `None` for aligned compare panes, whose gaps
     /// stay blank.
     past_end: Option<Row>,
+    /// Aligned compare panes only: the rows where the other side has lines and this side
+    /// has none. They show a dimmed `-` across the text.
+    filled: Vec<bool>,
+    filler: Row,
     blank: Rc<Row>,
     status: Row,
     status_hits: StatusHits,
@@ -260,6 +312,13 @@ impl PaneFrame {
             let previous = reusable.and_then(|previous| previous.find_cached(visual));
             body[visual.screen_row] = Some(painter.row(visual, geometry, previous));
         }
+        let filled: Vec<bool> = match parts.aligned {
+            Some((alignment, top)) => (0..usize::from(height))
+                .map(|row| body[row].is_none() && top + row < alignment.len)
+                .collect(),
+            None => Vec::new(),
+        };
+        let filler = filler_row(viewport.text_span(), width);
         let blank = previous
             .filter(|previous| previous.rect.width == rect.width)
             .map_or_else(
@@ -311,7 +370,7 @@ impl PaneFrame {
                 .thumb(usize::from(height))
                 .map(|index| {
                     let row = body[index].as_ref().map_or_else(
-                        || past_end.as_ref().unwrap_or(blank.as_ref()),
+                        || gap_row(&filled, index, &filler, past_end.as_ref(), blank.as_ref()),
                         |row| row.paint.as_ref(),
                     );
                     (index, row.with_scroll_thumb())
@@ -334,6 +393,8 @@ impl PaneFrame {
             geometry,
             body,
             past_end,
+            filled,
+            filler,
             blank,
             status,
             status_hits,
@@ -359,6 +420,25 @@ impl PaneFrame {
         self.body[self.viewport.rows[index].screen_row].as_ref()
     }
 
+    /// The hit for a drag that started in this pane, with the pointer anywhere on screen. The
+    /// cell is clamped into the editor rows and the pane's columns, and the edge says which
+    /// way the pointer went past them.
+    fn captured(&self, pane: usize, x: u16, y: u16) -> Hit {
+        let rel_x = i32::from(x) - i32::from(self.rect.x);
+        let rel_y = i32::from(y) - i32::from(self.rect.y);
+        let rows = (i32::from(self.rect.height) - 1).max(1);
+        let cols = i32::from(self.rect.width).max(1);
+        let span = self.viewport.text_span();
+        let edge = edge_at(span.start as i32..span.end as i32, rows, rel_x, rel_y);
+        let cx = rel_x.clamp(0, cols - 1) as usize;
+        let cy = rel_y.clamp(0, rows - 1) as usize;
+        Hit {
+            pane,
+            target: HitTarget::Editor(self.viewport.position_at(cx, cy)),
+            edge,
+        }
+    }
+
     fn row(&self, y: u16) -> &Row {
         let row = usize::from(y - self.rect.y);
         if let Some((first, _)) = self.scroll_rows.first()
@@ -373,27 +453,36 @@ impl PaneFrame {
         } else {
             self.body[row].as_ref().map_or_else(
                 || {
-                    self.past_end
-                        .as_ref()
-                        .unwrap_or_else(|| self.blank.as_ref())
+                    gap_row(
+                        &self.filled,
+                        row,
+                        &self.filler,
+                        self.past_end.as_ref(),
+                        self.blank.as_ref(),
+                    )
                 },
                 |cached| &cached.paint,
             )
         }
     }
 
-    fn target(&self, x: u16, y: u16) -> HitTarget {
+    fn target(&self, x: u16, y: u16) -> (HitTarget, Edge) {
         let x = usize::from(x - self.rect.x);
         let y = usize::from(y - self.rect.y);
-        if y + 1 == usize::from(self.rect.height) {
-            HitTarget::Status(
+        let height = usize::from(self.rect.height);
+        if y + 1 == height {
+            let target = HitTarget::Status(
                 self.status_hits
                     .iter()
                     .find(|(range, _)| range.contains(&x))
                     .map(|(_, item)| *item),
-            )
+            );
+            (target, Edge::default())
         } else {
-            HitTarget::Editor(self.viewport.position_at(x, y))
+            let span = self.viewport.text_span();
+            let rows = height as i32 - 1;
+            let edge = edge_at(span.start as i32..span.end as i32, rows, x as i32, y as i32);
+            (HitTarget::Editor(self.viewport.position_at(x, y)), edge)
         }
     }
 }
@@ -520,6 +609,7 @@ impl Frame {
         {
             return Some(Hit {
                 pane: self.active,
+                edge: Edge::default(),
                 target: match input {
                     OverlayInput::Search => HitTarget::Search,
                     OverlayInput::Popup => HitTarget::Popup(
@@ -534,9 +624,9 @@ impl Frame {
         }
         self.panes.iter().enumerate().find_map(|(pane, frame)| {
             let frame = frame.as_ref()?;
-            frame.rect.contains(x, y).then(|| Hit {
-                pane,
-                target: frame.target(x, y),
+            frame.rect.contains(x, y).then(|| {
+                let (target, edge) = frame.target(x, y);
+                Hit { pane, target, edge }
             })
         })
     }
@@ -560,6 +650,12 @@ impl Renderer {
     }
     pub fn hit_at(&self, column: u16, row: u16) -> Option<Hit> {
         self.previous.as_ref()?.hit_at(column, row)
+    }
+
+    /// The hit for a drag that started in `pane`, even when the pointer is outside it.
+    pub fn captured_hit(&self, pane: usize, column: u16, row: u16) -> Option<Hit> {
+        let frame = self.previous.as_ref()?.panes.get(pane)?.as_ref()?;
+        Some(frame.captured(pane, column, row))
     }
 
     pub fn draw(&mut self, out: &mut impl Write, app: &mut App) -> io::Result<()> {

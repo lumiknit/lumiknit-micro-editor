@@ -64,7 +64,7 @@ impl Default for GutterOptions {
             hint: "·".into(),
             added: "▍".into(),
             modified: "▍".into(),
-            deleted: "▔".into(),
+            deleted: "▍".into(),
         }
     }
 }
@@ -119,6 +119,16 @@ impl View {
     pub fn scroll(&mut self, buffer: &Buffer, down: bool, rows: usize, wrap: bool) {
         let wrap = wrap_width(wrap, self.text_width);
         self.top = self.shift_rows(buffer, self.top, down, rows, wrap, None);
+        self.detach_cursor();
+    }
+
+    /// Moves the text left or right by `columns` without moving the cursor.
+    pub fn scroll_columns(&mut self, right: bool, columns: usize) {
+        self.left = if right {
+            self.left + columns
+        } else {
+            self.left.saturating_sub(columns)
+        };
         self.detach_cursor();
     }
 
@@ -439,9 +449,15 @@ impl Viewport {
         }
     }
 
-    pub fn position_at(&self, column: usize, row: usize) -> Option<usize> {
+    /// The screen columns of the text, after the gutters and the wrap marker.
+    pub fn text_span(&self) -> std::ops::Range<usize> {
         let gutters = usize::from(self.diagnostic_gutter) + usize::from(self.diff_gutter);
         let prefix = gutter_width(gutters, self.number_width) + usize::from(self.markers);
+        prefix..prefix + self.text_width
+    }
+
+    pub fn position_at(&self, column: usize, row: usize) -> Option<usize> {
+        let prefix = self.text_span().start;
         let target = column.saturating_sub(prefix).min(self.text_width);
         self.rows
             .binary_search_by_key(&row, |row| row.screen_row)

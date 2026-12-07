@@ -107,7 +107,9 @@ pub fn catalog() -> Result<
                 .command
                 .first()
                 .filter(|first| !first.is_empty())
-                .ok_or_else(|| format!("Default LSP catalog: {} needs an executable", entry.name))?;
+                .ok_or_else(|| {
+                    format!("Default LSP catalog: {} needs an executable", entry.name)
+                })?;
             Ok((entry.name.to_owned(), Rc::new(server)))
         })
         .collect::<Result<_, String>>()?;

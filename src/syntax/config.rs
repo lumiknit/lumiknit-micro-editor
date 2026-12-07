@@ -229,9 +229,8 @@ impl Languages {
                     "[languages.default] cannot set {key}; set it in [languages.NAME]"
                 ));
             }
-            let mut shared = toml::Value::Table(static_editing_table(
-                &crate::lang_static::DEFAULT_EDITING,
-            ));
+            let mut shared =
+                toml::Value::Table(static_editing_table(&crate::lang_static::DEFAULT_EDITING));
             merge(&mut shared, toml::Value::Table(user_default));
             let shared_options: LanguageOptions = shared
                 .clone()

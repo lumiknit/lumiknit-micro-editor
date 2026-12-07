@@ -9,6 +9,15 @@ use crate::{
 pub struct Hit {
     pub pane: usize,
     pub target: HitTarget,
+    /// Set when the pointer is on the edge of the text area, where a drag keeps scrolling.
+    pub edge: Edge,
+}
+
+/// Which way a drag at this cell should scroll: `-1`, `0` or `1` on each axis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Edge {
+    pub dx: i8,
+    pub dy: i8,
 }
 
 pub enum HitTarget {

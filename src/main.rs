@@ -31,7 +31,7 @@ use crossterm::{
     event::{
         self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
         EnableFocusChange, EnableMouseCapture, Event, KeyEventKind, KeyboardEnhancementFlags,
-        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     style::{Attribute, SetAttribute},
@@ -142,6 +142,8 @@ fn run(mut app: App) -> Result<(), cli::Error> {
         terminal.update_mouse(&mut output, app.mouse_enabled(mouse_supported))?;
         if needs_draw {
             renderer.draw(&mut output, &mut app)?;
+            let pane = app.active_pane();
+            app.drag_autoscroll_settle(|column, row| renderer.captured_hit(pane, column, row));
             let title = app.window_title();
             if title != shown_title {
                 set_window_title(&mut output, &title)?;
@@ -183,6 +185,7 @@ fn wait_for_input(app: &mut App, renderer: &ui::Renderer) -> io::Result<bool> {
             .scroll_expiry()
             .into_iter()
             .chain(app.notice_deadline())
+            .chain(app.drag_autoscroll_due())
             .min()
             .map(|time| time.saturating_duration_since(Instant::now()));
         // Git, shell and grep results, and LSP responses that are awaited, are polled
@@ -213,7 +216,8 @@ fn wait_for_input(app: &mut App, renderer: &ui::Renderer) -> io::Result<bool> {
         let scroll_due = renderer
             .scroll_expiry()
             .is_some_and(|time| time <= Instant::now());
-        if polled || expired || spinning || scroll_due {
+        let dragged = app.drag_autoscroll_tick(Instant::now());
+        if polled || expired || spinning || scroll_due || dragged {
             return Ok(true);
         }
     }
@@ -231,7 +235,15 @@ fn handle_event(app: &mut App, terminal: &Terminal, renderer: &ui::Renderer, inp
             true
         }
         Event::Mouse(event) if terminal.mouse => {
-            app.mouse(event, renderer.hit_at(event.column, event.row));
+            // A drag belongs to the pane it started in, even when the pointer leaves it.
+            let captured = app.dragging()
+                && matches!(event.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_));
+            let hit = if captured {
+                renderer.captured_hit(app.active_pane(), event.column, event.row)
+            } else {
+                renderer.hit_at(event.column, event.row)
+            };
+            app.mouse(event, hit);
             true
         }
         Event::Resize(_, _) => {

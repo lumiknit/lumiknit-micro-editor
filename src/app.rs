@@ -36,7 +36,7 @@ mod save;
 pub(crate) mod shell;
 mod worker;
 use document::Document;
-use mouse::{Click, MouseSelection};
+use mouse::{Click, DragScroll, MouseSelection};
 use save::PendingSave;
 pub(crate) use save::SaveRequest;
 use shell::ShellOptions;
@@ -45,7 +45,7 @@ mod popup;
 use crate::popup::GotoTarget;
 pub use crate::popup::{Body, Confirm, Doc, Item, Keys, List, Popup, Preview, Prompt, PromptKind};
 pub(crate) use files::resolve_path;
-pub use panes::{Hit, HitTarget, PaneRender};
+pub use panes::{Edge, Hit, HitTarget, PaneRender};
 
 mod close;
 mod confirm;
@@ -106,6 +106,7 @@ pub struct App {
     grammar_hints: BTreeSet<String>,
     click: Option<Click>,
     drag: Option<MouseSelection>,
+    drag_scroll: Option<DragScroll>,
 }
 
 /// The message for a file that could not be read as text in the chosen encoding.
@@ -257,6 +258,7 @@ impl App {
             navigation: History::default(),
             click: None,
             drag: None,
+            drag_scroll: None,
         };
         if let Some((level, text)) = problem {
             app.notify(level, text);

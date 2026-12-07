@@ -53,7 +53,7 @@ info = "●"
 hint = "·"
 added = "▍"
 modified = "▍"
-deleted = "▔"
+deleted = "▍"
 
 [ui]
 cursor_in = 4 # Keep this many rows above and below the cursor when possible.
