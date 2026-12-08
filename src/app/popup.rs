@@ -125,7 +125,7 @@ fn run_preview_reads(
             continue;
         };
         let text = read_job(&job);
-        if results.send((job, text)).is_err() {
+        if crate::wake::send(&results, (job, text)).is_err() {
             break;
         }
     }

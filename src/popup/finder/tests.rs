@@ -26,7 +26,8 @@ fn slash_prefix_is_grep_and_other_prefixes_are_unchanged() {
         GotoInput::Line {
             file: "main.rs",
             line: 7,
-            column: None
+            column: None,
+            end: None
         }
     ));
     assert!(matches!(
@@ -34,7 +35,8 @@ fn slash_prefix_is_grep_and_other_prefixes_are_unchanged() {
         GotoInput::Line {
             file: "main.go",
             line: 34,
-            column: Some(3)
+            column: Some(3),
+            end: None
         }
     ));
     assert!(matches!(
@@ -42,7 +44,26 @@ fn slash_prefix_is_grep_and_other_prefixes_are_unchanged() {
         GotoInput::Line {
             file: "",
             line: 12,
-            column: None
+            column: None,
+            end: None
+        }
+    ));
+    assert!(matches!(
+        GotoInput::parse("main.rs:12-34"),
+        GotoInput::Line {
+            file: "main.rs",
+            line: 12,
+            column: None,
+            end: Some(34)
+        }
+    ));
+    assert!(matches!(
+        GotoInput::parse("main.rs:12..34"),
+        GotoInput::Line {
+            file: "main.rs",
+            line: 12,
+            column: None,
+            end: Some(34)
         }
     ));
     assert!(matches!(

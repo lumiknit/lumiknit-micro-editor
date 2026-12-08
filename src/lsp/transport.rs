@@ -45,7 +45,7 @@ impl Transport {
             let mut stdin = stdin;
             for message in written {
                 if let Err(error) = write_message(&mut stdin, &message) {
-                    let _ = write_errors.send(Err(error.to_string()));
+                    let _ = crate::wake::send(&write_errors, Err(error.to_string()));
                     break;
                 }
             }
@@ -55,7 +55,7 @@ impl Transport {
             loop {
                 let message = read_message(&mut stdout).map_err(|error| error.to_string());
                 let done = message.is_err();
-                if read.send(message).is_err() || done {
+                if crate::wake::send(&read, message).is_err() || done {
                     break;
                 }
             }

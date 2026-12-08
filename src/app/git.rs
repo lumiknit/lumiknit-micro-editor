@@ -138,6 +138,18 @@ impl DiffSlot {
         now.duration_since(since) >= DEBOUNCE
     }
 
+    /// When `due` will first return true for `key`, if the quiet period is what holds it.
+    fn due_at(&self, key: Key) -> Option<Instant> {
+        if self.current(key) || self.requested == Some(key) {
+            return None;
+        }
+        match self.seen {
+            Some((seen, since)) if seen == key => Some(since + DEBOUNCE),
+            // Not observed yet. `poll_git` runs before the loop waits, so this is rare.
+            _ => Some(Instant::now() + DEBOUNCE),
+        }
+    }
+
     /// Stores `diff` when `key` is the key requested last. Returns whether it was stored.
     fn accept(&mut self, key: Key, diff: LineDiff) -> bool {
         if self.requested != Some(key) {
@@ -373,6 +385,33 @@ impl App {
         changed
     }
 
+    /// When the next debounced diff job is due. The loop wakes then, so a pending job does
+    /// not need a timer tick.
+    pub fn git_deadline(&self) -> Option<Instant> {
+        let shown = self.shown_documents();
+        let mut earliest: Option<Instant> = None;
+        let mut note = |time: Option<Instant>| {
+            if let Some(time) = time {
+                earliest = Some(earliest.map_or(time, |current| current.min(time)));
+            }
+        };
+        for (index, document) in self.documents.iter().enumerate() {
+            let version = document.buffer.version();
+            if document.git.baseline.is_some() {
+                let key = (document.git.generation, version);
+                note(document.git.gutter.due_at(key));
+            }
+            if shown.contains(&index) && document.buffer.dirty() {
+                let key = (document.git.saved_generation, version);
+                note(document.git.saved.due_at(key));
+            }
+        }
+        if let Some((index, key)) = self.pair_key() {
+            note(self.documents[index].git.pair.due_at(key));
+        }
+        earliest
+    }
+
     pub(super) fn refresh_git(&mut self, index: usize) {
         let document = &mut self.documents[index];
         let options = &self.config.settings.git;
@@ -454,7 +493,7 @@ fn run_worker(jobs: mpsc::Receiver<Job>, results: mpsc::Sender<Output>) {
                     diff: LineDiff::exact(base.as_ref(), &text),
                 },
             };
-            if results.send(output).is_err() {
+            if crate::wake::send(&results, output).is_err() {
                 return;
             }
         }

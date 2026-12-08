@@ -24,13 +24,14 @@ mod textutil;
 mod theme;
 mod ui;
 mod vcs;
+mod wake;
 
 use app::App;
 use clap::Parser;
 use crossterm::{
     cursor::Show,
     event::{
-        self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
         EnableFocusChange, EnableMouseCapture, Event, KeyEventKind, KeyboardEnhancementFlags,
         MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
@@ -42,7 +43,8 @@ use std::{
     env,
     io::{self, Write},
     process::{Command, ExitCode},
-    time::{Duration, Instant},
+    sync::mpsc::{Receiver, RecvTimeoutError},
+    time::Instant,
 };
 
 #[derive(Default)]
@@ -140,8 +142,9 @@ fn run(mut app: App) -> Result<(), cli::Error> {
     let mut needs_draw = true;
     let mut shown_title = String::new();
     let mut progress = terminal_progress::Progress::default();
+    let messages = wake::start();
     while !app.quit {
-        poll_background(&mut app);
+        needs_draw |= poll_background(&mut app);
         let (change, progress_due) = progress.poll(app.background_busy(), Instant::now());
         if let Some(shown) = change {
             terminal_progress::write(&mut output, shown)?;
@@ -158,18 +161,13 @@ fn run(mut app: App) -> Result<(), cli::Error> {
             }
             needs_draw = false;
         }
-        if wait_for_input(&mut app, &renderer, progress_due)? {
-            // Background work or a timer changed what is shown.
-            needs_draw = true;
-            continue;
-        }
-        // Handle the event that woke us, then everything already queued, before drawing once.
-        loop {
-            let input = event::read()?;
-            needs_draw |= handle_event(&mut app, &terminal, &renderer, input);
-            if app.quit || !event::poll(Duration::ZERO)? {
-                break;
-            }
+        let message = next_message(&app, &renderer, progress_due, &messages)?;
+        needs_draw |= handle_message(&mut app, &terminal, &renderer, message);
+        // Take everything already queued, then draw once.
+        while !app.quit
+            && let Ok(message) = messages.try_recv()
+        {
+            needs_draw |= handle_message(&mut app, &terminal, &renderer, Some(message));
         }
     }
     Ok(())
@@ -184,52 +182,51 @@ fn poll_background(app: &mut App) -> bool {
     lsp | git | shell | grep
 }
 
-/// Waits until input is ready, or until background work or a timer needs a redraw. Returns
-/// `true` in the second case. Returns `false` when input is ready or nothing is pending.
-fn wait_for_input(
-    app: &mut App,
+/// Blocks until a message arrives, or until the next deadline. `None` means a deadline
+/// passed with nothing received.
+fn next_message(
+    app: &App,
     renderer: &ui::Renderer,
     progress_due: Option<Instant>,
-) -> io::Result<bool> {
-    loop {
-        let expiry = renderer
-            .scroll_expiry()
-            .into_iter()
-            .chain(app.notice_deadline())
-            .chain(app.drag_autoscroll_due())
-            .chain(progress_due)
-            .min()
-            .map(|time| time.saturating_duration_since(Instant::now()));
-        // Git, shell and grep results, and LSP responses that are awaited, are polled
-        // at a short tick. Other LSP traffic (mainly diagnostics) is only checked at a
-        // moderate tick: the reader thread cannot wake crossterm's poll, and a live
-        // server stays alive for the whole session, so a short tick would wake the
-        // editor needlessly while idle.
-        // Busy work shows in the terminal's own progress indicator (OSC 9;4), so the status
-        // line spinner does not wake the editor: it moves when the screen is drawn anyway.
-        let background =
-            if app.git_active() || app.shell_active() || app.grep_active() || app.lsp_busy() {
-                Some(Duration::from_millis(25))
-            } else if app.lsp_active() {
-                Some(Duration::from_millis(150))
-            } else {
-                None
-            };
-        let Some(wait) = expiry.into_iter().chain(background).min() else {
-            return Ok(false);
-        };
-        if event::poll(wait)? {
-            return Ok(false);
+    messages: &Receiver<wake::Msg>,
+) -> io::Result<Option<wake::Msg>> {
+    let deadline = renderer
+        .scroll_expiry()
+        .into_iter()
+        .chain(app.notice_deadline())
+        .chain(app.drag_autoscroll_due())
+        .chain(progress_due)
+        .chain(app.background_deadline())
+        .min();
+    let disconnected = || io::Error::new(io::ErrorKind::BrokenPipe, "the event channel closed");
+    match deadline {
+        Some(time) => match messages.recv_timeout(time.saturating_duration_since(Instant::now())) {
+            Ok(message) => Ok(Some(message)),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(disconnected()),
+        },
+        None => messages.recv().map(Some).map_err(|_| disconnected()),
+    }
+}
+
+/// Handles one message. `None` is a deadline. Returns whether the screen needs a redraw.
+fn handle_message(
+    app: &mut App,
+    terminal: &Terminal,
+    renderer: &ui::Renderer,
+    message: Option<wake::Msg>,
+) -> bool {
+    match message {
+        Some(wake::Msg::Input(input)) => handle_event(app, terminal, renderer, input),
+        // The results are read at the top of the loop, after this call.
+        Some(wake::Msg::Wake) => {
+            wake::taken();
+            false
         }
-        let polled = poll_background(app);
-        let expired = app.expire_notices();
-        let scroll_due = renderer
-            .scroll_expiry()
-            .is_some_and(|time| time <= Instant::now());
-        let dragged = app.drag_autoscroll_tick(Instant::now());
-        let progress_changed = progress_due.is_some_and(|due| due <= Instant::now());
-        if polled || expired || scroll_due || dragged || progress_changed {
-            return Ok(true);
+        None => {
+            app.expire_notices();
+            app.drag_autoscroll_tick(Instant::now());
+            true
         }
     }
 }

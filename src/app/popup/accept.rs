@@ -95,11 +95,21 @@ impl App {
                     Ok(false)
                 }
             }
-            GotoInput::Line { file, line, column } => self
+            GotoInput::Line {
+                file,
+                line,
+                column,
+                end,
+            } => self
                 .goto_target(root, targets, index, file, Some(line))
                 .inspect(|found| {
-                    if *found && let Some(column) = column {
-                        self.jump_to_line_col(line, column);
+                    if !*found {
+                        return;
+                    }
+                    match (end, column) {
+                        (Some(end), _) => self.select_lines(line, end),
+                        (None, Some(column)) => self.jump_to_line_col(line, column),
+                        (None, None) => {}
                     }
                 }),
         }
@@ -108,6 +118,12 @@ impl App {
     /// Puts the cursor at `line` and `column` (1-based) and scrolls it into view.
     pub(in crate::app) fn jump_to_line_col(&mut self, line: usize, column: usize) {
         self.buffer_mut().move_to_position(line, column);
+        self.focus_cursor();
+    }
+
+    /// Selects lines `start` through `end` (1-based, inclusive) and scrolls them into view.
+    pub(in crate::app) fn select_lines(&mut self, start: usize, end: usize) {
+        self.buffer_mut().select_line_range(start, end);
         self.focus_cursor();
     }
 

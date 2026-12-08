@@ -24,7 +24,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use url::Url;
 
@@ -452,6 +452,9 @@ impl<T> PendingBatch<T> {
     }
 }
 
+/// How long a server may take to answer `initialize` before it is given up on.
+const INIT_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Default)]
 pub struct Lsp {
     servers: Vec<Server>,
@@ -698,8 +701,13 @@ impl Lsp {
         }
     }
 
-    pub fn active(&self) -> bool {
-        self.servers.iter().any(|server| server.transport.is_some())
+    /// When the first server that has not answered its initialization gives up on it.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.servers
+            .iter()
+            .filter(|server| server.transport.is_some() && server.capabilities.is_none())
+            .map(|server| server.started + INIT_TIMEOUT)
+            .min()
     }
 
     /// Puts `items` on the document at `path`, as a server's publish would. For tests that
@@ -1338,7 +1346,7 @@ impl Lsp {
                     Ok(message) => message,
                     Err(_)
                         if server.capabilities.is_none()
-                            && server.started.elapsed() >= Duration::from_secs(10) =>
+                            && server.started.elapsed() >= INIT_TIMEOUT =>
                     {
                         Err("initialization timed out".into())
                     }

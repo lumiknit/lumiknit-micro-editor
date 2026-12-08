@@ -2,7 +2,11 @@
 //! and the document symbols. The query decides which of these it is. The app fills in the
 //! rows, since they depend on the open buffers and on the search.
 
-use crate::{app::files::FileKind, lsp, textutil::parse_location};
+use crate::{
+    app::files::FileKind,
+    lsp,
+    textutil::{parse_line_range, parse_location},
+};
 use std::{cell::Cell, path::PathBuf};
 
 /// What the finder lists besides the query. The app loads the files and the symbols.
@@ -30,11 +34,13 @@ pub enum GotoInput<'a> {
     Grep(&'a str),
     Command(&'a str),
     Symbol(&'a str),
-    /// `file:LINE` or `file:LINE:COL`. An empty `file` means the current buffer.
+    /// `file:LINE`, `file:LINE:COL`, or `file:A-B` / `file:A..B`. An empty `file` means
+    /// the current buffer. `end` is the last line of a range; a range has no column.
     Line {
         file: &'a str,
         line: usize,
         column: Option<usize>,
+        end: Option<usize>,
     },
 }
 
@@ -71,8 +77,21 @@ impl<'a> GotoInput<'a> {
             Self::Grep(pattern)
         } else {
             // A trailing `:` is dropped, so `main.rs:` finds `main.rs`.
+            if let Some((file, line, end)) = parse_line_range(input) {
+                return Self::Line {
+                    file,
+                    line,
+                    column: None,
+                    end: Some(end),
+                };
+            }
             match parse_location(input) {
-                (file, Some(line), column) => Self::Line { file, line, column },
+                (file, Some(line), column) => Self::Line {
+                    file,
+                    line,
+                    column,
+                    end: None,
+                },
                 (file, None, _) => Self::File(file),
             }
         }

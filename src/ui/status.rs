@@ -83,12 +83,13 @@ pub(super) fn status_row(
                     )),
                     StatusItem::Lsp => lsp_entry(app)?,
                     StatusItem::Diagnostics => diagnostics_entry(app, pane)?,
-                    StatusItem::Selections => {
-                        if count < 2 {
-                            return None;
-                        }
-                        Entry::plain(format!("{count} sel"))
-                    }
+                    // A lone cursor is not shown. A lone selection shows `1 sel`. Several
+                    // cursors show `n cur`, or `n sel` once any of them selects text.
+                    StatusItem::Selections => match (count, selected) {
+                        (1, false) => return None,
+                        (_, true) => Entry::plain(format!("{count} sel")),
+                        (_, false) => Entry::plain(format!("{count} cur")),
+                    },
                     StatusItem::Format => format_entry(app, buffer)?,
                     StatusItem::Help => return None,
                 };

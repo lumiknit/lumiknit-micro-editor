@@ -1,8 +1,10 @@
 use super::*;
+use std::time::Instant;
 
 impl App {
-    pub fn lsp_active(&self) -> bool {
-        self.lsp.active()
+    /// When the language server work needs the loop again, such as an initialization timeout.
+    pub fn lsp_deadline(&self) -> Option<Instant> {
+        self.lsp.next_deadline()
     }
 
     pub fn lsp_busy(&self) -> bool {

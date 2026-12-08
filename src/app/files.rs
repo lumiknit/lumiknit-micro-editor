@@ -244,7 +244,7 @@ fn run_scans(jobs: mpsc::Receiver<ScanKey>, results: mpsc::Sender<(ScanKey, List
             continue;
         };
         let listing = scan_workspace(key.cwd.clone(), key.hidden);
-        if results.send((key, listing)).is_err() {
+        if crate::wake::send(&results, (key, listing)).is_err() {
             break;
         }
     }

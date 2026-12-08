@@ -519,5 +519,18 @@ pub fn parse_location(input: &str) -> (&str, Option<usize>, Option<usize>) {
     (head, Some(last), None)
 }
 
+/// Splits a typed line range: `path:A-B` or `path:A..B`, with 1-based inclusive numbers.
+/// Returns the path part and the two lines. `None` when the suffix is not such a range,
+/// or when `B` is before `A`. A drive letter is not taken as a path.
+pub fn parse_line_range(input: &str) -> Option<(&str, usize, usize)> {
+    let text = input.trim_end_matches(':');
+    let (head, last) = text.rsplit_once(':')?;
+    let (start, end) = last.split_once("..").or_else(|| last.split_once('-'))?;
+    let start = parse_one_based(start)?;
+    let end = parse_one_based(end)?;
+    let is_drive = head.len() == 1 && head.as_bytes()[0].is_ascii_alphabetic();
+    (end >= start && !is_drive).then_some((head, start, end))
+}
+
 #[cfg(test)]
 mod tests;

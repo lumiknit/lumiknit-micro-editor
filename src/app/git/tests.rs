@@ -63,6 +63,23 @@ fn gutter_diff_waits_for_debounce_and_tracks_staleness() {
 }
 
 #[test]
+fn due_at_is_the_moment_due_starts_returning_true() {
+    let mut git = DocumentGit {
+        baseline: Some(Rope::from_str("a\n")),
+        generation: 1,
+        ..DocumentGit::default()
+    };
+    let start = Instant::now();
+    assert!(!git.gutter.due((1, 3), start));
+    assert_eq!(git.gutter.due_at((1, 3)), Some(start + DEBOUNCE));
+    assert!(git.gutter.due((1, 3), start + DEBOUNCE));
+
+    // Once the job is requested, nothing waits on the quiet period.
+    git.gutter.requested = Some((1, 3));
+    assert_eq!(git.gutter.due_at((1, 3)), None);
+}
+
+#[test]
 fn result_for_an_old_key_is_discarded() {
     let mut slot = DiffSlot::default();
     let start = Instant::now();

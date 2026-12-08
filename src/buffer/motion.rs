@@ -107,6 +107,17 @@ impl Buffer {
         self.set_selections(vec![Selection::cursor(position)]);
     }
 
+    /// Selects whole lines `start` through `end` (1-based, inclusive). The selection runs from
+    /// the start of `start` to the end of `end`, and the head is on `end`.
+    pub fn select_line_range(&mut self, start: usize, end: usize) {
+        let last = self.text.len_lines() - 1;
+        let start = start.saturating_sub(1).min(last);
+        let end = end.saturating_sub(1).min(last);
+        let anchor = self.text.line_to_char(start);
+        let head = self.text.line_to_char(end) + line_content_len(self.text.line(end));
+        self.set_selections(vec![Selection { anchor, head }]);
+    }
+
     pub fn cell_column(&self, position: usize) -> usize {
         let line = self.text.char_to_line(position);
         let start = self.text.line_to_char(line);

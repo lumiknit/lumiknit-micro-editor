@@ -16,6 +16,23 @@ fn parse_location_takes_only_numeric_suffixes() {
 }
 
 #[test]
+fn parse_line_range_takes_dash_and_dotdot() {
+    assert_eq!(parse_line_range("main.go:12-34"), Some(("main.go", 12, 34)));
+    assert_eq!(
+        parse_line_range("main.go:12..34"),
+        Some(("main.go", 12, 34))
+    );
+    assert_eq!(parse_line_range("main.go:5..5:"), Some(("main.go", 5, 5)));
+    assert_eq!(parse_line_range(":3-4"), Some(("", 3, 4)));
+    assert_eq!(parse_line_range("main.go:34-12"), None);
+    assert_eq!(parse_line_range("main.go:0-3"), None);
+    assert_eq!(parse_line_range("main.go:3-"), None);
+    assert_eq!(parse_line_range("main.go:12"), None);
+    assert_eq!(parse_line_range("a-b.go"), None);
+    assert_eq!(parse_line_range("C:1-2"), None);
+}
+
+#[test]
 fn parse_location_drops_trailing_colons() {
     assert_eq!(parse_location("main.go:"), ("main.go", None, None));
     assert_eq!(parse_location("main.go:12:"), ("main.go", Some(12), None));

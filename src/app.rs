@@ -15,6 +15,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
+    time::Instant,
 };
 pub(crate) mod commands;
 use commands::Cmd;
@@ -302,6 +303,17 @@ impl App {
 
     /// Whether any background work is running: the language server, a git or shell job, a
     /// goto-palette search, or a save.
+    /// The next time background work needs the loop: a debounced diff, or a server's
+    /// initialization timeout. Times that have passed are left out.
+    pub fn background_deadline(&self) -> Option<Instant> {
+        let now = Instant::now();
+        self.git_deadline()
+            .into_iter()
+            .chain(self.lsp_deadline())
+            .filter(|time| *time > now)
+            .min()
+    }
+
     pub fn background_busy(&self) -> bool {
         self.lsp_busy()
             || self.git_active()

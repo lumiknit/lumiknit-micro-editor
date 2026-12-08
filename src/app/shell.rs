@@ -607,7 +607,7 @@ fn kill_child(#[cfg_attr(not(unix), allow(unused_variables))] pid: u32, child: &
 fn collect_worker(requests: mpsc::Receiver<Request>, results: mpsc::Sender<(u64, Output)>) {
     for request in requests {
         let job = request.job;
-        if results.send((job, collect(request))).is_err() {
+        if crate::wake::send(&results, (job, collect(request))).is_err() {
             return;
         }
     }

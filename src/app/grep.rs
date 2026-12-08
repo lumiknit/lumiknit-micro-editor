@@ -194,15 +194,18 @@ fn run_job(job: &Job, latest: &AtomicU64, events: &mpsc::Sender<Event>) {
                 job: job.id,
                 found: hit,
             };
-            if events.send(event).is_err() {
+            if crate::wake::send(events, event).is_err() {
                 return;
             }
         }
     }
-    let _ = events.send(Event::Done {
-        job: job.id,
-        capped,
-    });
+    let _ = crate::wake::send(
+        events,
+        Event::Done {
+            job: job.id,
+            capped,
+        },
+    );
 }
 
 /// Matching lines of one file, at most `limit`. Unreadable, binary, large, and
