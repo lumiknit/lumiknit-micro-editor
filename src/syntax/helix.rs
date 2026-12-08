@@ -149,17 +149,14 @@ fn candidate_origins(source: BuiltinQuerySource) -> &'static [QueryOrigin] {
     }
 }
 
-fn lookup_origin(origin: QueryOrigin, name: &str) -> Option<&'static str> {
+fn lookup_origin(origin: QueryOrigin, name: &str) -> Option<String> {
     match origin {
         QueryOrigin::Lu => helix_builtin::get_lu(name),
         QueryOrigin::Helix => helix_builtin::get(name),
     }
 }
 
-fn resolve_for_source(
-    source: BuiltinQuerySource,
-    name: &str,
-) -> Option<(QueryOrigin, &'static str)> {
+fn resolve_for_source(source: BuiltinQuerySource, name: &str) -> Option<(QueryOrigin, String)> {
     for &origin in candidate_origins(source) {
         if let Some(body) = lookup_origin(origin, name) {
             return Some((origin, body));
@@ -180,7 +177,7 @@ impl QuerySources {
     fn read_with(
         &mut self,
         name: &str,
-        lookup: &impl Fn(&str) -> Result<(QueryOrigin, &'static str), String>,
+        lookup: &impl Fn(&str) -> Result<(QueryOrigin, String), String>,
     ) -> Result<(), String> {
         if name.is_empty()
             || matches!(name, "." | "..")
@@ -211,7 +208,7 @@ impl QuerySources {
         for parent in parents {
             self.read_with(parent, lookup)?;
         }
-        self.body.push_str(text);
+        self.body.push_str(&text);
         self.body.push('\n');
         self.files.push(
             Path::new("runtime/queries")

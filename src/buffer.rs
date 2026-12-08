@@ -500,32 +500,6 @@ impl Buffer {
         self.apply_plans(Edit::Command, undo_limit, edits, self.selections.clone())
     }
 
-    /// Replaces `range` with `text` for a completion preview. The edit adds no undo entry and
-    /// keeps the redo stack. The caller puts the text back itself, so a cancelled preview
-    /// leaves no trace in the history. `cursor` is the single cursor after the edit.
-    pub fn preview_replace(
-        &mut self,
-        range: Range<usize>,
-        text: &str,
-        cursor: usize,
-    ) -> Option<ChangeSet> {
-        let redo = std::mem::take(&mut self.redo);
-        let edits = vec![(None, PlannedEdit::insert(range, text))];
-        let change = self.apply_plans(Edit::Command, 0, edits, vec![Selection::cursor(cursor)]);
-        self.redo = redo;
-        change
-    }
-
-    /// The revision that dirty tracking compares with the saved one.
-    pub fn revision(&self) -> usize {
-        self.revision
-    }
-
-    /// Sets the revision back, once a preview has put the text back exactly.
-    pub fn set_revision(&mut self, revision: usize) {
-        self.revision = revision;
-    }
-
     pub fn apply_format_edits(
         &mut self,
         edits: Vec<(Range<usize>, String)>,

@@ -291,9 +291,9 @@ impl Store {
             .map(Path::to_path_buf)
             .or_else(|| installed.query.as_ref().map(|_| dir.join(QUERY)));
         let bundled = match name {
-            "go" => Some(include_str!("../../runtime/queries/go.scm")),
-            "rust" => Some(include_str!("../../runtime/queries/rust.scm")),
-            "toml" => Some(include_str!("../../runtime/queries/toml.scm")),
+            "go" => crate::bundled::text("queries/go.scm"),
+            "rust" => crate::bundled::text("queries/rust.scm"),
+            "toml" => crate::bundled::text("queries/toml.scm"),
             _ => None,
         };
         let use_bundled = query_override.is_none()
@@ -303,7 +303,7 @@ impl Store {
             && installed.helix_revision.is_none();
         let query = if use_bundled
             && let Some(body) = bundled
-            && let Ok(query) = Query::new(&language, body)
+            && let Ok(query) = Query::new(&language, &body)
         {
             Some(query)
         } else {
@@ -314,7 +314,7 @@ impl Store {
         };
         let (injection_query, injection_languages) =
             if let Some((body, languages)) = builtin_injections(name) {
-                (Query::new(&language, body).ok().map(Rc::new), languages)
+                (Query::new(&language, &body).ok().map(Rc::new), languages)
             } else {
                 (None, &[][..])
             };
@@ -666,14 +666,14 @@ impl Store {
     }
 }
 
-fn builtin_injections(name: &str) -> Option<(&'static str, &'static [Option<&'static str>])> {
+fn builtin_injections(name: &str) -> Option<(String, &'static [Option<&'static str>])> {
     match name {
         "markdown" => Some((
-            include_str!("../../runtime/queries/markdown-injections.scm"),
+            crate::bundled::text("queries/markdown-injections.scm")?,
             &[None],
         )),
         "html" => Some((
-            include_str!("../../runtime/queries/html-injections.scm"),
+            crate::bundled::text("queries/html-injections.scm")?,
             &[Some("javascript"), Some("css")],
         )),
         _ => None,

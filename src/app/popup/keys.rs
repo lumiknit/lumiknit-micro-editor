@@ -43,8 +43,6 @@ impl App {
             _ => Outcome::None,
         };
         self.popup_outcome(popup, outcome);
-        // A click that only moves the selection previews that candidate.
-        self.preview_completion();
     }
 
     /// Acts on what the popup asked for. `popup` is the popup that answered. It is put back

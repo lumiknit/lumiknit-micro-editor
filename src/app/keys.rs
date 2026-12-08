@@ -5,13 +5,7 @@ impl App {
         self.click = None;
         self.drag = None;
         if event.code == KeyCode::Esc && self.pending.is_none() && self.completing() {
-            // A selected (previewed) candidate is accepted, as Enter does. With none
-            // selected, Esc only closes the list.
-            if self.candidate_previewed() {
-                self.popup_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-            } else {
-                self.cancel_completion();
-            }
+            self.cancel_completion();
             return;
         }
         // Esc stops a running shell command before any other Esc behavior.

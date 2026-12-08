@@ -29,31 +29,11 @@ pub fn list_overlay(editor: Rect, theme: &Theme, view: &ListView) -> Option<Over
         geo.space
             .saturating_sub(lines.len())
             .min(if view.finder { usize::MAX } else { 10 });
-    let preview = (geo.preview_width != 0).then(|| {
-        let (lines, highlight) = match &view.preview {
-            Some(pane) => preview_rows(
-                &pane.text,
-                pane.target,
-                geo.preview_width.saturating_sub(3),
-                geo.space,
-                view.preview_wrap,
-            ),
-            None => (Vec::new(), None),
-        };
-        let styles = view
-            .preview
-            .as_ref()
-            .and_then(|pane| pane.text.styles.get());
-        let runs = lines
-            .iter()
-            .map(|line| styles.map_or_else(Vec::new, |styles| row_runs(styles, line)))
-            .collect();
-        Preview {
-            width: geo.preview_width,
-            lines,
-            runs,
-            highlight,
-        }
+    let preview = (geo.preview_width != 0).then(|| PreviewPane {
+        width: geo.preview_width,
+        height: geo.space,
+        wrap: view.preview_wrap,
+        view: view.preview.clone(),
     });
     let total = view.rows.len();
     let first = list_window(view.selected, total, count);

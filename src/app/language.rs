@@ -65,11 +65,6 @@ impl App {
                 return Err(format!("{name} changed after the server computed the edit"));
             }
             let index = self.document_index(&path);
-            if index == Some(self.active_document()) && self.candidate_previewed() {
-                return Err(format!(
-                    "{name}: finish the completion preview before applying edits"
-                ));
-            }
             let new_buffer = match index {
                 Some(_) => None,
                 None => Some(

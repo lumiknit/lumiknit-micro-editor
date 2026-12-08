@@ -59,7 +59,13 @@ pub fn frame(spec: Frame) -> Overlay {
         overlay.push(OverlayRow::text(row));
     }
     let mut cursor = None;
-    let preview_pane = preview.as_ref();
+    let (pane_rows, highlight) = preview
+        .as_ref()
+        .map_or((Vec::new(), None), PreviewPane::rows);
+    let pane_styles = preview
+        .as_ref()
+        .and_then(|pane| pane.view.as_ref())
+        .and_then(|view| view.text.styles.get());
     for (index, line) in lines.into_iter().enumerate() {
         let mut row = Row::default();
         if framed {
@@ -109,20 +115,21 @@ pub fn frame(spec: Frame) -> Overlay {
                 None
             }
         };
-        if let Some(pane) = preview_pane {
+        if preview.is_some() {
             row.push("│ ", 2, Style::Dim);
-            let reverse = pane.highlight == Some(index);
+            let reverse = highlight == Some(index);
             let base = if reverse {
                 Style::Reverse
             } else {
                 Style::Plain
             };
             let width = preview_width.saturating_sub(2);
-            match (pane.lines.get(index), pane.runs.get(index)) {
-                (Some(line), Some(runs)) => {
-                    paint_runs(&mut row, &line.text, runs, width, base, reverse);
+            match pane_rows.get(index) {
+                Some(line) => {
+                    let runs = pane_styles.map_or_else(Vec::new, |styles| row_runs(styles, line));
+                    paint_runs(&mut row, &line.text, &runs, width, base, reverse);
                 }
-                _ => row.spaces(width, base),
+                None => row.spaces(width, base),
             }
         }
         if framed {

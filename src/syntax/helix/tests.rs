@@ -3,11 +3,14 @@ use super::*;
 #[test]
 fn inherits_queries_in_order_without_duplicates_and_accepts_dotted_names() {
     let lookup = |name: &str| match name {
-        "base" => Ok((QueryOrigin::Helix, "(base) @base\n")),
-        "middle" => Ok((QueryOrigin::Lu, "; inherits: base\n(middle) @middle\n")),
+        "base" => Ok((QueryOrigin::Helix, "(base) @base\n".to_owned())),
+        "middle" => Ok((
+            QueryOrigin::Lu,
+            "; inherits: base\n(middle) @middle\n".to_owned(),
+        )),
         "robots.txt" => Ok((
             QueryOrigin::Helix,
-            "; inherits: base, middle\n(child) @child\n",
+            "; inherits: base, middle\n(child) @child\n".to_owned(),
         )),
         _ => Err(format!("missing {name}")),
     };

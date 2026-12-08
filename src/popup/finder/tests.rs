@@ -89,3 +89,9 @@ fn queries_of_one_mode_keep_the_selection() {
     assert!(!GotoInput::parse("/a").same_results(GotoInput::parse("re:a")));
     assert!(!GotoInput::parse(">a").same_results(GotoInput::parse("@a")));
 }
+
+#[test]
+fn file_and_line_of_same_file_are_same_results_but_grep_is_not() {
+    assert!(GotoInput::parse("a.rs").same_results(GotoInput::parse("a.rs:3")));
+    assert!(!GotoInput::parse("a.rs").same_results(GotoInput::parse("/a.rs")));
+}

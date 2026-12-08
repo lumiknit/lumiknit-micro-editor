@@ -44,16 +44,6 @@ pub enum GotoInput<'a> {
     },
 }
 
-/// The kind of rows a query lists. Queries of one mode keep the selection when they change.
-#[derive(PartialEq, Eq)]
-enum Mode {
-    Path,
-    Regex,
-    Grep,
-    Command,
-    Symbol,
-}
-
 impl Finder {
     /// Whether the query is a file query, so the finder has a file list and the hidden
     /// files toggle applies.
@@ -118,19 +108,20 @@ impl<'a> GotoInput<'a> {
         }
     }
 
-    fn mode(self) -> Mode {
-        match self {
-            Self::File(_) | Self::Line { .. } => Mode::Path,
-            Self::Regex(_) => Mode::Regex,
-            Self::Grep(_) => Mode::Grep,
-            Self::Command(_) => Mode::Command,
-            Self::Symbol(_) => Mode::Symbol,
-        }
-    }
-
     /// Whether two queries list the same rows, so the selection can stay where it is.
+    /// A file and a line in a file both list paths, so they count as the same kind.
     pub fn same_results(self, other: Self) -> bool {
-        self.mode() == other.mode() && self.query() == other.query()
+        let same_kind = matches!(
+            (self, other),
+            (
+                Self::File(_) | Self::Line { .. },
+                Self::File(_) | Self::Line { .. }
+            ) | (Self::Regex(_), Self::Regex(_))
+                | (Self::Grep(_), Self::Grep(_))
+                | (Self::Command(_), Self::Command(_))
+                | (Self::Symbol(_), Self::Symbol(_))
+        );
+        same_kind && self.query() == other.query()
     }
 }
 

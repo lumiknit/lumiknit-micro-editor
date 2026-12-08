@@ -22,20 +22,9 @@ pub struct Completion {
     pub armed: bool,
     pub pending: bool,
     offset: usize,
+    /// Buffer version when the list was built. Answers from the server and accepts are
+    /// dropped when the buffer has changed since.
     version: usize,
-    /// The candidate whose text is in the buffer while the selection previews it.
-    preview: Option<Preview>,
-    /// Buffer revision before the first preview, restored when the preview is put back.
-    revision: usize,
-}
-
-/// Text that a selected candidate put in the buffer. The text before it is kept, so the
-/// preview can be put back exactly.
-struct Preview {
-    index: usize,
-    start: usize,
-    original: String,
-    inserted: usize,
 }
 
 impl App {
@@ -62,12 +51,6 @@ impl App {
 
     pub fn completing(&self) -> bool {
         self.completion().is_some()
-    }
-
-    /// Whether the open completion list has a candidate selected and previewed in the buffer.
-    pub(super) fn candidate_previewed(&self) -> bool {
-        self.completion()
-            .is_some_and(|completion| completion.preview.is_some())
     }
 
     pub(super) fn show_completion(&mut self, typed: Option<char>) {
@@ -106,8 +89,6 @@ impl App {
                     pending,
                     offset,
                     version,
-                    preview: None,
-                    revision: 0,
                 }),
             ));
         } else if manual {
@@ -200,83 +181,20 @@ impl App {
             (false, false) => 0,
         };
         list.armed = true;
-        self.preview_completion();
         true
     }
 
-    /// Shows the selected candidate in the buffer. Pending lists wait for the server first,
-    /// since its answer would not match a changed buffer.
-    pub(super) fn preview_completion(&mut self) {
-        let Some(mut list) = self.take_completion() else {
-            return;
-        };
-        if let Body::Completion(completion) = &mut list.body {
-            self.preview_candidate(completion, list.selected);
-        }
-        self.popup = Some(Popup::List(list));
-    }
-
-    fn preview_candidate(&mut self, completion: &mut Completion, selected: usize) {
-        if completion.pending
-            || completion
-                .preview
-                .as_ref()
-                .is_some_and(|preview| preview.index == selected)
-            || self.pane_read_only(self.active_pane())
-        {
-            return;
-        }
-        let Some(item) = completion.candidates.get(selected) else {
-            return;
-        };
-        let (range, text) = item.primary.clone();
-        let buffer = self.buffer();
-        if completion.version != buffer.version() || range.end > buffer.text().len_chars() {
-            return;
-        }
-        if completion.preview.is_none() {
-            completion.revision = buffer.revision();
-        }
-        self.restore_preview(completion);
-        let text = self.buffer().normalize_newlines(&text);
-        let original = self.buffer().text().slice(range.clone()).to_string();
-        let inserted = text.chars().count();
-        let cursor = range.start + inserted;
-        self.edit_buffer(|buffer, _| buffer.preview_replace(range.clone(), &text, cursor));
-        completion.preview = Some(Preview {
-            index: selected,
-            start: range.start,
-            original,
-            inserted,
-        });
-        completion.version = self.buffer().version();
-    }
-
-    /// Puts back the text that a preview replaced, along with the revision from before it.
-    fn restore_preview(&mut self, completion: &mut Completion) {
-        let Some(preview) = completion.preview.take() else {
-            return;
-        };
-        let offset = completion.offset;
-        let range = preview.start..preview.start + preview.inserted;
-        self.edit_buffer(|buffer, _| buffer.preview_replace(range, &preview.original, offset));
-        self.buffer_mut().set_revision(completion.revision);
-        completion.version = self.buffer().version();
-    }
-
-    /// Makes candidate `index` the buffer text. A preview is put back first, so the result
-    /// is one edit on the original text. That edit is one undo step. `additional` also
-    /// applies the candidate's additional edits.
+    /// Inserts candidate `index` into the buffer, replacing the range it was built for. That
+    /// edit is one undo step. `additional` also applies the candidate's additional edits.
     pub(super) fn accept_candidate(
         &mut self,
-        completion: &mut Completion,
+        completion: &Completion,
         index: usize,
         additional: bool,
     ) {
         if completion.version != self.buffer().version() {
             return;
         }
-        self.restore_preview(completion);
         if self.buffer().selections() != [super::Selection::cursor(completion.offset)] {
             return;
         }
@@ -319,27 +237,16 @@ impl App {
         false
     }
 
-    /// Closes the list. A previewed candidate stays in the buffer, as if it was accepted
-    /// without its additional edits.
+    /// Closes the list. The buffer is left as it is.
     pub(super) fn dismiss_completion(&mut self) {
-        if let Some(mut list) = self.take_completion() {
-            if let Body::Completion(completion) = &mut list.body
-                && let Some(index) = completion.preview.as_ref().map(|preview| preview.index)
-            {
-                self.accept_candidate(completion, index, false);
-            }
+        if self.take_completion().is_some() {
             self.commands.clear();
         }
     }
 
-    /// Esc. Closes the list and puts back the text that a preview replaced.
+    /// Esc. Closes the list without touching the buffer.
     pub(super) fn cancel_completion(&mut self) {
-        if let Some(mut list) = self.take_completion() {
-            if let Body::Completion(completion) = &mut list.body {
-                self.restore_preview(completion);
-            }
-            self.commands.clear();
-        }
+        self.dismiss_completion();
     }
 
     /// Stops waiting for a server response that will never arrive. Word candidates

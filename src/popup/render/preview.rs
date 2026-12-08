@@ -6,6 +6,17 @@ use super::{
 use crate::{popup::TAB_WIDTH, popup::list::LineStyles, text::cell_width, ui::screen::Style};
 use unicode_segmentation::UnicodeSegmentation;
 
+/// One drawn row of a preview: its text, and where it starts in its source line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewRow {
+    pub text: String,
+    /// Index of the source line in the preview text.
+    pub source: usize,
+    /// Char offset of the row's first char within the source line. Wrapped rows continue
+    /// the line, so this is not zero for them.
+    pub start: usize,
+}
+
 /// The rows of a preview pane `height` rows tall and `width` cells wide. Source lines are cut
 /// at the edge, or wrapped when `wrap` is set. With a `target` line, the window is centered on
 /// the target's first row, clamped to the start and end of the text, and that row is returned

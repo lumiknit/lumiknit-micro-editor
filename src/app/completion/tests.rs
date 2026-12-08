@@ -32,16 +32,19 @@ fn typed_prefix() -> App {
 }
 
 #[test]
-fn tab_and_shift_tab_cycle_and_preview_the_candidate() {
+fn tab_and_shift_tab_cycle_the_selection_without_changing_the_buffer() {
     let mut app = typed_prefix();
+    let before = app.buffer().text().to_string();
+    let cursor = app.buffer().selections().to_vec();
 
     press(&mut app, KeyCode::Tab);
     assert_eq!(selected(&app), Some(0));
-    assert_eq!(app.buffer().text().to_string(), "alpha\nalpine\nalpha\n");
+    assert_eq!(app.buffer().text().to_string(), before);
+    assert_eq!(app.buffer().selections(), cursor);
 
     press(&mut app, KeyCode::Tab);
     assert_eq!(selected(&app), Some(1));
-    assert_eq!(app.buffer().text().to_string(), "alpha\nalpine\nalpine\n");
+    assert_eq!(app.buffer().text().to_string(), before);
 
     // Tab past the last candidate wraps to the first.
     press(&mut app, KeyCode::Tab);
@@ -50,11 +53,21 @@ fn tab_and_shift_tab_cycle_and_preview_the_candidate() {
     // Shift+Tab from the first candidate wraps to the last.
     app.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
     assert_eq!(selected(&app), Some(1));
-    assert_eq!(app.buffer().text().to_string(), "alpha\nalpine\nalpine\n");
+    assert_eq!(app.buffer().text().to_string(), before);
+    assert_eq!(app.buffer().selections(), cursor);
+}
 
-    // Esc accepts the previewed candidate, as Enter does.
-    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert_eq!(app.buffer().text().to_string(), "alpha\nalpine\nalpine\n");
+#[test]
+fn esc_closes_the_list_and_leaves_the_buffer_unchanged_after_selecting() {
+    let mut app = typed_prefix();
+    let before = app.buffer().text().to_string();
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.buffer().text().to_string(), before);
+
+    press(&mut app, KeyCode::Esc);
+    assert!(app.popup.is_none());
+    assert_eq!(app.buffer().text().to_string(), before);
 }
 
 #[test]
@@ -70,24 +83,7 @@ fn esc_without_a_selected_candidate_closes_the_list_and_keeps_the_text() {
 }
 
 #[test]
-fn esc_accepts_the_previewed_candidate_like_enter() {
-    let mut app = typed_prefix();
-    let before = app.buffer().text().to_string();
-    press(&mut app, KeyCode::Tab);
-    press(&mut app, KeyCode::Tab);
-    assert_ne!(app.buffer().text().to_string(), before);
-
-    press(&mut app, KeyCode::Esc);
-    assert!(app.popup.is_none());
-    assert_eq!(app.buffer().text().to_string(), "alpha\nalpine\nalpine\n");
-
-    // Accepting is one undo step, the same as Enter.
-    app.key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
-    assert_eq!(app.buffer().text().to_string(), before);
-}
-
-#[test]
-fn enter_accepts_the_preview_as_one_undo_step() {
+fn enter_accepts_the_selected_candidate_as_one_undo_step() {
     let mut app = typed_prefix();
     let before = app.buffer().text().to_string();
     press(&mut app, KeyCode::Tab);
@@ -103,9 +99,9 @@ fn enter_accepts_the_preview_as_one_undo_step() {
 }
 
 #[test]
-fn typing_keeps_the_previewed_text_and_goes_on() {
+fn typing_after_selecting_types_at_the_prefix() {
     let mut app = typed_prefix();
     press(&mut app, KeyCode::Tab);
     press(&mut app, KeyCode::Char('x'));
-    assert_eq!(app.buffer().text().to_string(), "alpha\nalpine\nalphax\n");
+    assert_eq!(app.buffer().text().to_string(), "alpha\nalpine\nalpx\n");
 }

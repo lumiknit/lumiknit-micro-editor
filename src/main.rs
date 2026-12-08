@@ -2,6 +2,7 @@
 mod internal;
 mod app;
 mod buffer;
+mod bundled;
 mod cli;
 mod config;
 mod diff;

@@ -122,13 +122,14 @@ impl Cli {
             (
                 "Default config",
                 "default-config.toml",
-                include_str!("../runtime/default-config.toml").into(),
+                crate::bundled::text("default-config.toml")
+                    .ok_or("missing bundled default-config.toml")?,
             )
         } else if self.theme {
             (
                 "Default theme",
                 "theme.toml",
-                include_str!("../runtime/theme.toml").into(),
+                crate::bundled::text("theme.toml").ok_or("missing bundled theme.toml")?,
             )
         } else if self.themes {
             ("Themes", "themes.tsv", themes_report()?)
@@ -142,7 +143,7 @@ impl Cli {
             (
                 "Guide",
                 "guide.md",
-                include_str!("../runtime/guide.md").into(),
+                crate::bundled::text("guide.md").ok_or("missing bundled guide.md")?,
             )
         } else if self.tree_sitter_list {
             ("Tree-sitter grammars", "grammars.tsv", grammar_report()?)

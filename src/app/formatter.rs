@@ -131,7 +131,6 @@ impl App {
         if let Some(index) = self.document_index(&origin.path)
             && (saving
                 || (index == self.active_document() && !self.pane_read_only(self.active_pane())))
-            && (index != self.active_document() || !self.candidate_previewed())
             && self.lsp.document_version(&origin.path) == Some(origin.version)
         {
             match result.and_then(|edits| {

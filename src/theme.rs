@@ -11,7 +11,6 @@ use std::{
 pub const DEFAULT_THEME: &str = "default";
 
 /// The built-in theme file. `lu --theme` prints it.
-pub const BUILTIN_SOURCE: &str = include_str!("../runtime/theme.toml");
 
 #[derive(Clone)]
 pub struct Theme {
@@ -103,8 +102,9 @@ impl Theme {
     }
 
     fn with_depth(user: toml::Table, depth: ColorDepth) -> Result<Self, String> {
+        let source = crate::bundled::text("theme.toml").ok_or("Default theme: missing")?;
         let mut defaults: toml::Table =
-            toml::from_str(BUILTIN_SOURCE).map_err(|error| format!("Default theme: {error}"))?;
+            toml::from_str(&source).map_err(|error| format!("Default theme: {error}"))?;
         defaults.remove("name");
         // Scopes merge by name, so a user style replaces the built-in style as a whole.
         let mut scopes = BTreeMap::new();

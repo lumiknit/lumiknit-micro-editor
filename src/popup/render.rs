@@ -16,7 +16,7 @@ pub use completion::completion_overlay;
 pub use dialogs::{confirm_overlay, doc_overlay, keys_overlay, prompt_overlay, search_overlay};
 pub use draw::frame;
 pub use list::{list_overlay, list_window};
-pub use preview::{paint_runs, preview_rows, row_runs};
+pub use preview::{PreviewRow, paint_runs, preview_rows, row_runs};
 pub use wrap::wrapped_lines;
 
 use super::{LineInput, Row as ListRow, input::View, list::PreviewText};
@@ -103,27 +103,6 @@ pub struct InputLine {
     width: usize,
 }
 
-/// The preview pane beside a list: its width, and one text line per row. `highlight` is the
-/// row of the target line, drawn like a selected row.
-pub struct Preview {
-    pub width: usize,
-    pub lines: Vec<PreviewRow>,
-    /// The styled runs of each row, parallel to `lines`.
-    pub runs: Vec<Vec<(Range<usize>, TextStyle)>>,
-    pub highlight: Option<usize>,
-}
-
-/// One drawn row of a preview: its text, and where it starts in its source line.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreviewRow {
-    pub text: String,
-    /// Index of the source line in the preview text.
-    pub source: usize,
-    /// Char offset of the row's first char within the source line. Wrapped rows continue
-    /// the line, so this is not zero for them.
-    pub start: usize,
-}
-
 /// Where and how to draw one popup.
 pub struct Frame<'a> {
     pub editor: Rect,
@@ -137,7 +116,7 @@ pub struct Frame<'a> {
     pub lines: Vec<Line>,
     /// Columns for the list part of each row, excluding the border and the preview.
     pub list_width: usize,
-    pub preview: Option<Preview>,
+    pub preview: Option<PreviewPane>,
     pub scroll: Option<(ScrollPosition, Range<usize>)>,
     /// Text on the bottom border, at the right, such as the hidden-files toggle.
     pub footer: Option<&'a str>,
@@ -145,9 +124,35 @@ pub struct Frame<'a> {
 }
 
 /// A preview's text, and the 1-based line to center and highlight, when the row has one.
+#[derive(Clone)]
 pub struct PreviewView {
     pub text: Rc<PreviewText>,
     pub target: Option<usize>,
+}
+
+/// The preview pane beside a list, `width` cells wide and `height` rows tall. Its rows are
+/// split from the text when the frame is drawn. Without a view the pane is blank.
+pub struct PreviewPane {
+    pub width: usize,
+    pub height: usize,
+    pub wrap: bool,
+    pub view: Option<PreviewView>,
+}
+
+impl PreviewPane {
+    /// The rows of the pane, and the row of the target line, which is drawn like a selection.
+    fn rows(&self) -> (Vec<PreviewRow>, Option<usize>) {
+        match &self.view {
+            Some(view) => preview_rows(
+                &view.text,
+                view.target,
+                self.width.saturating_sub(3),
+                self.height,
+                self.wrap,
+            ),
+            None => (Vec::new(), None),
+        }
+    }
 }
 
 /// The list popup as the app describes it. The app computes the parts that depend on its
