@@ -20,6 +20,7 @@ fn pieces_are_only_returned_for_the_joined_text_they_were_copied_with() {
         system: None,
         memory: None,
         pieces: None,
+        lines: None,
     };
     clipboard.set_with_pieces("a\nb".into(), Some(vec!["a".into(), "b".into()]));
     assert_eq!(

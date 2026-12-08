@@ -242,6 +242,20 @@ impl LineInput {
         self.edit(self.selection(), &text, true)
     }
 
+    /// Like [`LineInput::insert`] for pasted text. When the text spans several lines, each
+    /// line is trimmed and the lines are joined with no separator. Empty lines disappear.
+    pub fn paste(&mut self, text: &str) -> bool {
+        if !text.contains(['\n', '\r']) {
+            return self.insert(text);
+        }
+        let joined: String = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        self.insert(&joined)
+    }
+
     /// Replaces `range` with `with`. Typed text joins the undo step of the text typed before
     /// it. Returns whether the text changed.
     fn edit(&mut self, range: Range<usize>, with: &str, typing: bool) -> bool {

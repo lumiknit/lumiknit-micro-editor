@@ -75,8 +75,13 @@ pub(super) fn copy_or_cut(app: &mut App, cut: bool) -> Result<(), String> {
     }
     let limit = app.config.settings.editor.undo_limit;
     if let Some(text) = app.buffer().clipboard_text() {
-        let pieces = app.buffer().selected_pieces();
-        app.clipboard.set_with_pieces(text, pieces);
+        if app.buffer().has_selection() {
+            let pieces = app.buffer().selected_pieces();
+            app.clipboard.set_with_pieces(text, pieces);
+        } else {
+            let lines = app.buffer().cursor_line_pieces();
+            app.clipboard.set_line_copy(text, lines);
+        }
         if cut {
             app.edit_buffer(|buffer, _| buffer.cut_selection(limit));
         }

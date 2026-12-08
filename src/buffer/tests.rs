@@ -1429,3 +1429,26 @@ fn configured_indentation_ignores_changes_made_in_the_buffer() {
     assert_eq!(buffer.indentation(), other);
     assert_eq!(buffer.configured_indentation(), configured);
 }
+
+#[test]
+fn line_pieces_go_below_each_cursor_line_and_cursors_stay_put() {
+    let mut buffer = Buffer::from_input("one\ntwo\nthree\n");
+    buffer.set_selections(vec![Selection::cursor(1), Selection::cursor(5)]);
+    let pieces = buffer.cursor_line_pieces();
+    assert_eq!(pieces, vec!["one\n".to_owned(), "two\n".to_owned()]);
+    buffer.set_selections(vec![Selection::cursor(0), Selection::cursor(4)]);
+    buffer.insert_line_pieces(&pieces, 10).unwrap();
+    assert_eq!(buffer.text().to_string(), "one\none\ntwo\ntwo\nthree\n");
+    assert_eq!(buffer.selections()[0].head, 0);
+    assert_eq!(buffer.selections()[1].head, 4 + "one\n".len());
+    buffer.history(false).unwrap();
+    assert_eq!(buffer.text().to_string(), "one\ntwo\nthree\n");
+}
+
+#[test]
+fn line_piece_on_the_last_line_starts_a_new_line() {
+    let mut buffer = Buffer::from_input("one\ntwo");
+    buffer.set_selections(vec![Selection::cursor(5)]);
+    buffer.insert_line_pieces(&["two".to_owned()], 10).unwrap();
+    assert_eq!(buffer.text().to_string(), "one\ntwo\ntwo");
+}

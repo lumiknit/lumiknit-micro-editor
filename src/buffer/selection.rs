@@ -53,6 +53,69 @@ impl Buffer {
         self.apply_plans(Edit::Command, undo_limit, edits, self.selections.clone())
     }
 
+    /// The full text of the line under each cursor, in position order. Cursors on the same
+    /// line each get their own copy. Each piece keeps its line break.
+    pub fn cursor_line_pieces(&self) -> Vec<String> {
+        let mut heads: Vec<usize> = self.selections.iter().map(|s| s.head).collect();
+        heads.sort_unstable();
+        heads
+            .into_iter()
+            .map(|head| {
+                let line = self.text.char_to_line(head);
+                self.text.line(line).to_string()
+            })
+            .collect()
+    }
+
+    /// Inserts each piece as whole lines below the line of the cursor it goes with. The
+    /// cursors stay where they were. A cursor on the last line gets a new line break first.
+    /// `pieces` must have one entry per selection, in position order. One undo step.
+    pub fn insert_line_pieces(
+        &mut self,
+        pieces: &[String],
+        undo_limit: usize,
+    ) -> Option<ChangeSet> {
+        let mut order: Vec<usize> = (0..self.selections.len()).collect();
+        order.sort_by_key(|&index| self.selections[index].head);
+        let eol = self.eol();
+        let len = self.text.len_chars();
+        let ends_with_break = len > 0 && self.text.char(len - 1) == '\n';
+        let mut targets: Vec<(usize, usize, String)> = Vec::new();
+        for (index, piece) in order.into_iter().zip(pieces) {
+            let line = self.text.char_to_line(self.selections[index].head);
+            let piece = self.normalize_newlines(piece);
+            let (target, text) = if line + 1 < self.text.len_lines() {
+                let text = if piece.ends_with(eol) {
+                    piece
+                } else {
+                    format!("{piece}{eol}")
+                };
+                (self.text.line_to_char(line + 1), text)
+            } else if ends_with_break {
+                (len, piece)
+            } else {
+                (len, format!("{eol}{piece}"))
+            };
+            targets.push((index, target, text));
+        }
+        // A cursor moves by the text inserted at or before it.
+        let mut selections = self.selections.clone();
+        for selection in selections.iter_mut() {
+            let shift: usize = targets
+                .iter()
+                .filter(|(_, target, _)| *target <= selection.head)
+                .map(|(_, _, text)| text.chars().count())
+                .sum();
+            selection.anchor += shift;
+            selection.head += shift;
+        }
+        let edits: Vec<(Option<usize>, PlannedEdit)> = targets
+            .iter()
+            .map(|(_, target, text)| (None, PlannedEdit::insert(*target..*target, text)))
+            .collect();
+        self.apply_plans(Edit::Command, undo_limit, edits, selections)
+    }
+
     pub fn clipboard_text(&self) -> Option<String> {
         if self.has_selection() {
             return self.selected_text();

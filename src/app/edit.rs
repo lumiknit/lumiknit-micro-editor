@@ -4,7 +4,7 @@ impl App {
     pub fn paste(&mut self, text: &str) {
         self.dismiss_completion();
         if let Some(mut search) = self.search.take() {
-            search.input.insert(text);
+            search.input.paste(text);
             search.refresh(self.buffer());
             self.search = Some(search);
             self.focus_cursor();
@@ -14,7 +14,7 @@ impl App {
         match popup.as_mut() {
             Some(Popup::List(list)) => {
                 let previous = list.input.text().to_owned();
-                list.input.insert(text);
+                list.input.paste(text);
                 let input = list.input.text().to_owned();
                 if matches!(list.body, Body::Finder(_)) {
                     self.palette_query_changed(list, &previous, &input);
@@ -22,7 +22,7 @@ impl App {
                 list.selected = 0;
             }
             Some(Popup::Prompt(prompt)) => {
-                prompt.input.insert(text);
+                prompt.input.paste(text);
             }
             Some(_) => {}
             None => self.insert_text(text),
@@ -34,6 +34,15 @@ impl App {
     /// cursors one piece each, when there are as many cursors as pieces.
     pub(super) fn insert_text(&mut self, text: &str) {
         let limit = self.config.settings.editor.undo_limit;
+        let lines = self
+            .clipboard
+            .line_pieces_for(text)
+            .map(<[String]>::to_vec)
+            .filter(|lines| lines.len() == self.buffer().selections().len());
+        if let Some(lines) = lines {
+            self.edit_buffer(|buffer, _| buffer.insert_line_pieces(&lines, limit));
+            return;
+        }
         let pieces = self
             .clipboard
             .pieces_for(text)

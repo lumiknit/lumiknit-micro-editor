@@ -129,6 +129,9 @@ struct Clipboard {
     memory: Option<String>,
     /// Pieces copied from several selections, with the joined text that went to the clipboard.
     pieces: Option<(String, Vec<String>)>,
+    /// A copy made without a selection: the text and one whole line per cursor. Only applies
+    /// while the clipboard still holds that text.
+    lines: Option<(String, Vec<String>)>,
 }
 
 impl Clipboard {
@@ -137,6 +140,7 @@ impl Clipboard {
             system: arboard::Clipboard::new().ok(),
             memory: None,
             pieces: None,
+            lines: None,
         }
     }
 
@@ -153,12 +157,27 @@ impl Clipboard {
             self.system = None;
         }
         self.pieces = pieces.map(|pieces| (text.clone(), pieces));
+        self.lines = None;
         self.memory = Some(text);
+    }
+
+    /// Stores `text` as a copy made without a selection. `pieces` holds one line per cursor.
+    fn set_line_copy(&mut self, text: String, pieces: Vec<String>) {
+        self.set_with_pieces(text.clone(), None);
+        self.lines = Some((text, pieces));
     }
 
     /// The pieces of a multi-selection copy, when `text` is still that copy's joined text.
     fn pieces_for(&self, text: &str) -> Option<&[String]> {
         self.pieces
+            .as_ref()
+            .filter(|(joined, _)| joined == text)
+            .map(|(_, pieces)| pieces.as_slice())
+    }
+
+    /// The per-cursor lines of a line copy, when `text` is still that copy's text.
+    fn line_pieces_for(&self, text: &str) -> Option<&[String]> {
+        self.lines
             .as_ref()
             .filter(|(joined, _)| joined == text)
             .map(|(_, pieces)| pieces.as_slice())

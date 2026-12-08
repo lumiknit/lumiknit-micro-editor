@@ -254,3 +254,17 @@ fn unbound_backspace_runs_the_registry_command() {
     assert!(run_keys(&mut input, None, &backspace).changed);
     assert_eq!(input.text(), "a");
 }
+
+#[test]
+fn pasted_lines_are_trimmed_and_joined_without_spaces() {
+    let mut input = LineInput::default();
+    input.paste("  foo  \n\tbar\r\n\n baz ");
+    assert_eq!(input.text(), "foobarbaz");
+}
+
+#[test]
+fn single_line_paste_keeps_its_spaces() {
+    let mut input = LineInput::default();
+    input.paste("  a b  ");
+    assert_eq!(input.text(), "  a b  ");
+}
