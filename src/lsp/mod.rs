@@ -592,7 +592,13 @@ impl Lsp {
             Rc::make_mut(&mut document.diagnostics).remap(change);
             *document.filtered.get_mut() = None;
         }
-        let full = || vec![json!({ "text": text.to_string() })];
+        // The whole text is made once per edit, however many servers need it.
+        let mut whole: Option<Vec<Value>> = None;
+        let mut full = || {
+            whole
+                .get_or_insert_with(|| vec![json!({ "text": text.to_string() })])
+                .clone()
+        };
         for entry in &mut document.servers {
             let server = &self.servers[entry.server];
             let Some(capabilities) = &server.capabilities else {

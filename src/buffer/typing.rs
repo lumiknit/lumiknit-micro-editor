@@ -101,7 +101,9 @@ impl Buffer {
             }
             let head = selection.head;
             let range = if backward {
-                if let (Some(left), Some(right)) = (
+                if let Some(target) = buffer.indent_backspace_target(head) {
+                    target..head
+                } else if let (Some(left), Some(right)) = (
                     head.checked_sub(1)
                         .and_then(|position| buffer.text.get_char(position)),
                     buffer.text.get_char(head),
@@ -117,6 +119,30 @@ impl Buffer {
             };
             PlannedEdit::delete(range)
         })
+    }
+
+    /// For a backspace in the leading spaces of a line with space indentation, the position
+    /// one indent level back: columns 1..=width go to 0, width+1..=2*width go to width, and
+    /// so on. `None` when the cursor is not inside leading spaces or indents with tabs.
+    fn indent_backspace_target(&self, head: usize) -> Option<usize> {
+        if self.editing.indent.tabs {
+            return None;
+        }
+        let width = self.tab_width();
+        let line_start = self.text.line_to_char(self.text.char_to_line(head));
+        let column = head - line_start;
+        if width == 0 || column == 0 {
+            return None;
+        }
+        if !self
+            .text
+            .slice(line_start..head)
+            .chars()
+            .all(|ch| ch == ' ')
+        {
+            return None;
+        }
+        Some(line_start + (column - 1) / width * width)
     }
 
     /// Deletes from each cursor to where `direction` would move it. Selections are deleted

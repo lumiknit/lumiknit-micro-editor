@@ -198,20 +198,15 @@ struct LineCache {
 
 impl LineCache {
     fn get(&mut self, buffer: &Buffer, line: usize, wrap: Option<usize>) -> Rc<LineLayout> {
-        let key = (buffer.version(), wrap, buffer.tab_width());
+        let tab_width = buffer.tab_width();
+        let key = (buffer.version(), wrap, tab_width);
         if self.key != Some(key) {
             self.lines.clear();
             self.key = Some(key);
         }
         self.lines
             .entry(line)
-            .or_insert_with(|| {
-                Rc::new(LineLayout::new(
-                    buffer.text().line(line),
-                    wrap,
-                    buffer.tab_width(),
-                ))
-            })
+            .or_insert_with(|| Rc::new(LineLayout::new(buffer.text().line(line), wrap, tab_width)))
             .clone()
     }
 }

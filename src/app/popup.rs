@@ -135,7 +135,7 @@ fn run_preview_reads(
 fn read_job(job: &PreviewJob) -> Option<PreviewText> {
     match &job.key {
         PreviewKey::File { path, .. } => App::read_preview(path, job.line),
-        PreviewKey::Buffer { .. } => None,
+        PreviewKey::Buffer { .. } | PreviewKey::Directory { .. } => None,
     }
 }
 

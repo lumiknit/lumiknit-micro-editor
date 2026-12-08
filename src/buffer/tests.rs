@@ -1373,3 +1373,59 @@ fn adopt_disk_text_updates_detected_and_resolved_indentation() {
         }
     );
 }
+
+fn four_space_buffer(text: &str) -> Buffer {
+    let mut buffer = Buffer::from_input(text);
+    buffer.set_indentation(Indentation {
+        tabs: false,
+        width: 4,
+    });
+    buffer
+}
+
+#[test]
+fn backspace_in_leading_spaces_drops_one_indent_level() {
+    // Columns 1..=4 go to 0, 5..=8 go to 4, 9..=12 go to 8.
+    for (column, expected) in [(1, 0), (4, 0), (5, 4), (8, 4), (9, 8), (12, 8)] {
+        let mut buffer = four_space_buffer(&format!("{}x\n", " ".repeat(12)));
+        buffer.set_selections(vec![Selection::cursor(column)]);
+        buffer.delete(true, 0).unwrap();
+        assert_eq!(buffer.selections(), [Selection::cursor(expected)]);
+        assert_eq!(
+            buffer.text.to_string(),
+            format!("{}x\n", " ".repeat(12 - (column - expected)))
+        );
+    }
+}
+
+#[test]
+fn backspace_outside_leading_spaces_deletes_one_character() {
+    let mut buffer = four_space_buffer("ab  c\n");
+    buffer.set_selections(vec![Selection::cursor(4)]);
+    buffer.delete(true, 0).unwrap();
+    assert_eq!(buffer.text.to_string(), "ab c\n");
+
+    let mut tabs = Buffer::from_input("\t\tx\n");
+    tabs.set_indentation(Indentation {
+        tabs: true,
+        width: 4,
+    });
+    tabs.set_selections(vec![Selection::cursor(2)]);
+    tabs.delete(true, 0).unwrap();
+    assert_eq!(tabs.text.to_string(), "\tx\n");
+}
+
+#[test]
+fn configured_indentation_ignores_changes_made_in_the_buffer() {
+    let mut buffer = Buffer::from_input("one\ntwo\n");
+    let configured = buffer.configured_indentation();
+    assert_eq!(buffer.indentation(), configured);
+
+    let other = Indentation {
+        tabs: !configured.tabs,
+        width: configured.width,
+    };
+    buffer.set_indentation(other);
+    assert_eq!(buffer.indentation(), other);
+    assert_eq!(buffer.configured_indentation(), configured);
+}

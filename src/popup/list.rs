@@ -47,6 +47,11 @@ pub enum PreviewKey {
         modified: Option<SystemTime>,
         len: u64,
     },
+    /// A folder on disk, by path and modification time. Its entries change the time.
+    Directory {
+        path: PathBuf,
+        modified: Option<SystemTime>,
+    },
 }
 
 /// The text of a preview: the source lines from `first_line` (1-based) on. `requested` is the

@@ -32,8 +32,14 @@ pub fn keys_overlay(editor: Rect, theme: &Theme, keys: &Keys) -> Option<Overlay>
     Some(simple_box(editor, theme, &geo, y, &keys.title, lines, None))
 }
 
-/// A confirm dialog: its question, then the keys it answers to.
-pub fn confirm_overlay(editor: Rect, theme: &Theme, confirm: &Confirm) -> Option<Overlay> {
+/// A confirm dialog: its question, the unsaved buffers it lists (if any), then the keys it
+/// answers to.
+pub fn confirm_overlay(
+    editor: Rect,
+    theme: &Theme,
+    confirm: &Confirm,
+    unsaved: &[String],
+) -> Option<Overlay> {
     if editor.height == 0 {
         return None;
     }
@@ -45,6 +51,28 @@ pub fn confirm_overlay(editor: Rect, theme: &Theme, confirm: &Confirm) -> Option
             text: title.to_string(),
             ..Line::default()
         });
+    }
+    // Keep the rows for the blank lines and the action row, so the list fits the screen.
+    let room = geo.space.saturating_sub(lines.len() + 3);
+    if !unsaved.is_empty() && room > 0 {
+        let fits = unsaved.len() <= room;
+        let named = if fits {
+            unsaved.len()
+        } else {
+            room.saturating_sub(1)
+        };
+        lines.push(Line::default());
+        lines.extend(unsaved.iter().take(named).map(|label| Line {
+            text: label.clone(),
+            ..Line::default()
+        }));
+        if !fits && named < unsaved.len() {
+            lines.push(Line {
+                text: format!("… and {} more", unsaved.len() - named),
+                ..Line::default()
+            });
+        }
+        lines.push(Line::default());
     }
     lines.push(Line {
         text: confirm.actions().into(),

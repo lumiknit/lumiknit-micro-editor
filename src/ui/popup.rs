@@ -173,7 +173,14 @@ pub(super) fn build_popup(
         Popup::Prompt(prompt) => {
             render::prompt_overlay(editor, theme, prompt.kind.label(), &prompt.input)
         }
-        Popup::Confirm(kind) => render::confirm_overlay(editor, theme, kind),
+        Popup::Confirm(kind) => {
+            let unsaved = if kind.lists_unsaved() {
+                app.unsaved_labels()
+            } else {
+                Vec::new()
+            };
+            render::confirm_overlay(editor, theme, kind, &unsaved)
+        }
         Popup::Keys(keys) => render::keys_overlay(editor, theme, keys),
         Popup::Doc(doc) => render::doc_overlay(editor, cursor, theme, doc),
     }

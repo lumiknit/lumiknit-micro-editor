@@ -17,3 +17,31 @@ impl App {
         Ok(())
     }
 }
+
+/// Most unsaved buffers a confirm dialog names before it says how many are left out.
+pub(crate) const UNSAVED_LIST_MAX: usize = 8;
+
+impl App {
+    /// Labels of the buffers with unsaved changes, the active one first. At most
+    /// `UNSAVED_LIST_MAX` are named; a last line counts the rest.
+    pub fn unsaved_labels(&self) -> Vec<String> {
+        let active = self.active_document();
+        let mut dirty: Vec<usize> = (0..self.documents.len())
+            .filter(|&index| self.documents[index].buffer.dirty())
+            .collect();
+        if let Some(position) = dirty.iter().position(|&index| index == active) {
+            dirty.remove(position);
+            dirty.insert(0, active);
+        }
+        let mut labels: Vec<String> = dirty
+            .iter()
+            .take(UNSAVED_LIST_MAX)
+            .map(|&index| super::buffer_label(&self.documents[index]))
+            .collect();
+        let rest = dirty.len().saturating_sub(UNSAVED_LIST_MAX);
+        if rest > 0 {
+            labels.push(format!("… and {rest} more"));
+        }
+        labels
+    }
+}

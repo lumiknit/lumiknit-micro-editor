@@ -121,7 +121,17 @@ impl Buffer {
         self.editing.indent
     }
 
+    /// The indentation this buffer gets from its own language options and detected indent,
+    /// without any change made by the user since.
+    pub fn configured_indentation(&self) -> Indentation {
+        self.options
+            .clone()
+            .resolve(self.detected_indent, self.auto_detect_indent)
+            .indent
+    }
+
     /// The indentation found in the text when the file was loaded.
+    #[cfg(test)]
     pub fn detected_indentation(&self) -> Option<DetectedIndent> {
         self.detected_indent
     }

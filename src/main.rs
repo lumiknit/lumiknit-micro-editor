@@ -205,13 +205,11 @@ fn wait_for_input(
         // moderate tick: the reader thread cannot wake crossterm's poll, and a live
         // server stays alive for the whole session, so a short tick would wake the
         // editor needlessly while idle.
-        let spinning = app.lsp_progress_title().is_some();
+        // Busy work shows in the terminal's own progress indicator (OSC 9;4), so the status
+        // line spinner does not wake the editor: it moves when the screen is drawn anyway.
         let background =
             if app.git_active() || app.shell_active() || app.grep_active() || app.lsp_busy() {
                 Some(Duration::from_millis(25))
-            } else if spinning {
-                // The status line spinner animates only while a server is busy.
-                Some(Duration::from_millis(100))
             } else if app.lsp_active() {
                 Some(Duration::from_millis(150))
             } else {
@@ -230,7 +228,7 @@ fn wait_for_input(
             .is_some_and(|time| time <= Instant::now());
         let dragged = app.drag_autoscroll_tick(Instant::now());
         let progress_changed = progress_due.is_some_and(|due| due <= Instant::now());
-        if polled || expired || spinning || scroll_due || dragged || progress_changed {
+        if polled || expired || scroll_due || dragged || progress_changed {
             return Ok(true);
         }
     }

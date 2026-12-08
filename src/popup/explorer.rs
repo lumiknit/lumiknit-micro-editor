@@ -28,6 +28,8 @@ struct Listing {
 struct ListedEntry {
     file: bool,
     name: String,
+    /// `name` in lowercase, for the filter. Made once, when the folder is read.
+    lower: String,
     path: PathBuf,
     kind: FileKind,
 }
@@ -115,7 +117,7 @@ fn explorer_rows(
         .iter()
         .filter(|entry| hidden || !is_hidden_name(&entry.name))
         .count()
-        + 2;
+        + 1;
     let mut rows = Vec::new();
     let mut push = |path: PathBuf, text: String, kind: Option<FileKind>| {
         rows.push(Row {
@@ -131,7 +133,7 @@ fn explorer_rows(
         .iter()
         .filter(|entry| {
             !((!hidden && is_hidden_name(&entry.name) && !filter.starts_with('.'))
-                || !entry.name.to_lowercase().starts_with(&filter))
+                || !entry.lower.starts_with(&filter))
         })
         .map(|entry| {
             (
@@ -144,11 +146,6 @@ fn explorer_rows(
         .collect();
     if browsing {
         push(folder.join(".."), "../".into(), Some(FileKind::Directory));
-        push(
-            folder.to_owned(),
-            format!("./  {}", folder.display()),
-            Some(FileKind::Directory),
-        );
     } else if !path.is_dir() && (save || entries.is_empty() || !path.exists()) {
         let status = if path.exists() { "exists" } else { "new file" };
         let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -183,6 +180,7 @@ fn read_folder(folder: &Path) -> Option<Vec<ListedEntry>> {
                 };
                 Some(ListedEntry {
                     file,
+                    lower: name.to_lowercase(),
                     name,
                     path,
                     kind,

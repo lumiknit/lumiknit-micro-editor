@@ -357,7 +357,7 @@ fn saved_diff_aligns_both_orientations_and_keeps_its_baseline_read_only() {
     pane_key(&mut app, '2');
     let frame = Frame::build(&mut app, 73, 11, Some(&frame));
     let lower = frame.panes[1].as_ref().unwrap();
-    assert_eq!(lower.rect.y, 6);
+    assert_eq!(lower.rect.y, 5);
     assert_eq!(lower.viewport.rows[0].index.line, 3);
     assert!(matches!(
         frame.hit_at(8, 4).unwrap().target,

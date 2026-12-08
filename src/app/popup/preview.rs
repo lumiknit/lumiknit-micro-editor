@@ -11,10 +11,16 @@ impl App {
         let Preview::Path(path) = preview else {
             return None;
         };
-        if !path.is_file() {
+        let meta = std::fs::metadata(path).ok()?;
+        if meta.is_dir() {
+            return Some(PreviewKey::Directory {
+                path: path.clone(),
+                modified: meta.modified().ok(),
+            });
+        }
+        if !meta.is_file() {
             return None;
         }
-        let meta = std::fs::metadata(path).ok()?;
         Some(PreviewKey::File {
             path: path.clone(),
             modified: meta.modified().ok(),
@@ -76,6 +82,7 @@ impl App {
         let rule = match key {
             PreviewKey::File { path, .. } => languages.identify(path)?.1,
             PreviewKey::Buffer { index, .. } => self.documents.get(*index)?.language(languages)?.1,
+            PreviewKey::Directory { .. } => return None,
         };
         let grammar = rule.grammar.as_deref()?;
         let loaded = self
@@ -101,6 +108,41 @@ impl App {
         let Preview::Path(path) = preview else {
             return None;
         };
+        if path.is_dir() {
+            return Some(directory_preview(path));
+        }
         Self::read_preview(path, line)
     }
+}
+
+/// Most entries a folder preview lists before it says how many are left out.
+const DIRECTORY_PREVIEW_MAX: usize = 200;
+
+/// A folder preview: its full path, a blank line, then one line per entry. Folders come
+/// first, and folder names end with `/`.
+fn directory_preview(path: &Path) -> PreviewText {
+    let full = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let mut text = format!("(Directory) {}\n\n", full.display());
+    let mut entries: Vec<(bool, String)> = std::fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| {
+            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            (!is_dir, entry.file_name().to_string_lossy().into_owned())
+        })
+        .collect();
+    entries.sort_unstable_by_key(|(file, name)| (*file, name.to_lowercase()));
+    let total = entries.len();
+    for (file, name) in entries.iter().take(DIRECTORY_PREVIEW_MAX) {
+        text.push_str(name);
+        if !file {
+            text.push('/');
+        }
+        text.push('\n');
+    }
+    if total > DIRECTORY_PREVIEW_MAX {
+        text.push_str(&format!("… and {} more\n", total - DIRECTORY_PREVIEW_MAX));
+    }
+    PreviewText::new(text, 1, None)
 }

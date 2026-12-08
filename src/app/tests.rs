@@ -68,3 +68,36 @@ fn read_only_report_refuses_edits_but_still_copies() {
     app.run([Cmd::EditCopy]);
     assert_eq!(app.clipboard.memory.as_deref(), Some("hello\n"));
 }
+
+#[test]
+fn unsaved_list_puts_the_active_buffer_first_and_caps_the_count() {
+    use crate::app::confirm::UNSAVED_LIST_MAX;
+    let mut app = super::App::for_tests(vec![]);
+    for _ in 0..10 {
+        let index = app.push_document(crate::buffer::Buffer::new(None).unwrap());
+        app.documents[index].buffer.type_character('a', 10);
+    }
+    let last = app.documents.len() - 1;
+    app.select_document(last);
+
+    let labels = app.unsaved_labels();
+    assert_eq!(labels.len(), UNSAVED_LIST_MAX + 1);
+    assert_eq!(labels[0], super::buffer_label(&app.documents[last]));
+    assert_eq!(labels.last().unwrap(), "… and 2 more");
+}
+
+#[test]
+fn folder_preview_shows_full_path_then_entries_folders_first() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("zeta")).unwrap();
+    std::fs::write(dir.path().join("alpha.txt"), "").unwrap();
+    let app = super::App::for_tests(vec![]);
+    let text = app
+        .load_preview(&super::Preview::Path(dir.path().to_owned()), None)
+        .unwrap();
+    let full = std::fs::canonicalize(dir.path()).unwrap();
+    assert_eq!(
+        text.text,
+        format!("(Directory) {}\n\nzeta/\nalpha.txt\n", full.display())
+    );
+}

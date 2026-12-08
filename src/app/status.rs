@@ -5,13 +5,9 @@ impl App {
         self.config.keymap.shortcut(command, selected)
     }
 
-    /// Whether the buffer's indentation is what `languages.default` gives its detected indent.
+    /// Whether the buffer's indentation is what its own language settings give it.
     pub fn indent_is_default(&self, buffer: &Buffer) -> bool {
-        let default = self.config.languages.base_editing().clone().resolve(
-            buffer.detected_indentation(),
-            self.config.settings.editor.auto_detect_indent,
-        );
-        buffer.indentation() == default.indent
+        buffer.indentation() == buffer.configured_indentation()
     }
 
     pub fn status_items(&self) -> (&[StatusItem], &[StatusItem]) {

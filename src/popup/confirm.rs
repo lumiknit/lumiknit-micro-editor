@@ -45,6 +45,11 @@ impl Confirm {
         })
     }
 
+    /// Whether the dialog lists the buffers with unsaved changes under its title.
+    pub fn lists_unsaved(&self) -> bool {
+        matches!(self, Self::Quit | Self::CloseAll)
+    }
+
     /// The action row drawn under the title.
     pub fn actions(&self) -> &'static str {
         match self {

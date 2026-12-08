@@ -119,23 +119,19 @@ impl ScreenLayout {
                 };
                 ([Some(first), Some(second)], Some((divider, "│")))
             }
+            // No rule between stacked panes: each status row already ends its pane.
             Some(Split::Stacked) if height >= 5 => {
-                let half = (height - 1) / 2;
+                let half = height / 2;
                 let first = Rect {
                     height: half,
                     ..screen
                 };
                 let second = Rect {
-                    y: half + 1,
-                    height: height - half - 1,
-                    ..screen
-                };
-                let divider = Rect {
                     y: half,
-                    height: 1,
+                    height: height - half,
                     ..screen
                 };
-                ([Some(first), Some(second)], Some((divider, "─")))
+                ([Some(first), Some(second)], None)
             }
             _ => {
                 let mut panes = [None; 2];
