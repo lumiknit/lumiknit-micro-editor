@@ -60,6 +60,16 @@ impl MouseSelection {
     }
 }
 
+/// The selection that a shift+click extends: the one whose head is nearest the click. With
+/// several cursors, the first one in position order is not necessarily the one in use.
+fn active_selection(selections: &[Selection], position: usize) -> Selection {
+    selections
+        .iter()
+        .copied()
+        .min_by_key(|selection| selection.head.abs_diff(position))
+        .unwrap_or(Selection::cursor(position))
+}
+
 /// A drag held on the edge of the text area. The view keeps scrolling while the pointer
 /// stays there, one step per `AUTOSCROLL_INTERVAL`.
 pub(super) struct DragScroll {
@@ -296,7 +306,7 @@ impl App {
                 let previous = self.click.take();
                 self.drag = position.map(|position| {
                     if event.modifiers.contains(KeyModifiers::SHIFT) {
-                        let anchor = self.buffer().selections()[0].anchor;
+                        let anchor = active_selection(self.buffer().selections(), position).anchor;
                         return MouseSelection {
                             unit: SelectionUnit::Character,
                             start: position,

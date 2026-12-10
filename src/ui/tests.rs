@@ -547,3 +547,58 @@ fn editing_a_row_reuses_its_neighbors_and_emits_only_changed_cells() {
     assert!(!output.contains("unchanged"));
     assert!(!output.contains("\u{1b}[2J"));
 }
+
+#[test]
+fn shift_click_extends_the_cursor_in_use_not_the_first_selection() {
+    let mut app = App::for_tests(vec![]);
+    app.paste("abcdefghijklmnopqrstuvwxyz");
+    key(&mut app, KeyCode::Home, KeyModifiers::CONTROL);
+    let frame = Frame::build(&mut app, 80, 6, None);
+    let column_of = |position: usize| {
+        (0..80u16)
+            .find(|&column| {
+                matches!(
+                    frame.hit_at(column, 0).map(|hit| hit.target),
+                    Some(HitTarget::Editor(Some(p))) if p == position
+                )
+            })
+            .unwrap()
+    };
+    let click = |app: &mut App, position: usize, modifiers: KeyModifiers, kind: MouseEventKind| {
+        let column = column_of(position);
+        app.mouse(
+            MouseEvent {
+                kind,
+                column,
+                row: 0,
+                modifiers,
+            },
+            frame.hit_at(column, 0),
+        );
+    };
+    // A selection at 2..4 and a cursor at 20. The cursor is the one in use.
+    key(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Right, KeyModifiers::SHIFT);
+    key(&mut app, KeyCode::Right, KeyModifiers::SHIFT);
+    click(
+        &mut app,
+        20,
+        KeyModifiers::CONTROL,
+        MouseEventKind::Down(MouseButton::Left),
+    );
+    assert_eq!(app.buffer().selections().len(), 2);
+    click(
+        &mut app,
+        24,
+        KeyModifiers::SHIFT,
+        MouseEventKind::Down(MouseButton::Left),
+    );
+    assert_eq!(
+        app.buffer().selections(),
+        &[crate::buffer::Selection {
+            anchor: 20,
+            head: 24
+        }]
+    );
+}
